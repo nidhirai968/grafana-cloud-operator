@@ -1,4 +1,4 @@
-# Contributing to grafana-operator
+# Contributing to grafana-cloud-operator
 
 Thanks for your interest in contributing! This document covers how to get set up, what to work on, and how to submit changes.
 
@@ -15,7 +15,7 @@ Thanks for your interest in contributing! This document covers how to get set up
 
 ```bash
 git clone https://github.com/nidhirai968/grafana-cloud-operator.git
-cd grafana-operator
+cd grafana-cloud-operator
 go mod download
 ```
 
@@ -45,8 +45,7 @@ go run .
 
 The easiest place to start is open issues tagged `good first issue`. A few areas where help is especially welcome:
 
-- **Dashboard drift correction** — the alert and SLO controllers already detect and re-apply changes using hash comparison; the dashboard controller currently skips re-upload if a dashboard exists, so manual edits in Grafana UI are not reverted. Implementing this would make dashboards consistent with the other controllers.
-- **Tests** — current tests only cover dry-run paths; integration tests against a real (or mocked) Grafana API would be valuable.
+- **Integration tests** — unit tests cover dry-run paths but integration tests against a real (or mocked) Grafana API would give much stronger coverage across all three controllers.
 - **HTTP client timeouts** — `http.DefaultClient` is used without timeouts; wrapping calls with a configured client with sensible defaults would improve resilience.
 - **Helm chart** — a Helm chart for deploying the operator would make installation easier for most users.
 - **More SLO query types** — the SLO controller currently only supports `ratio` queries; adding `threshold` type support would broaden compatibility.

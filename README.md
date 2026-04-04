@@ -1,4 +1,4 @@
-# Grafana Operator
+# Grafana Cloud Operator
 
 A Kubernetes operator that manages **Grafana Cloud dashboards, alert rules, and SLOs as code** — using CRDs and GitOps. Define your observability resources in YAML alongside your service, and the operator keeps Grafana Cloud in sync.
 
@@ -181,7 +181,7 @@ make deploy    # deploys RBAC + operator
 ```bash
 kubectl get pods -n grafana-operator-system
 # NAME                               READY   STATUS    RESTARTS   AGE
-# grafana-operator-xxxxxxxxx-xxxxx   1/1     Running   0          30s
+# grafana-cloud-operator-xxxxxxxxx-xxxxx   1/1     Running   0          30s
 ```
 
 ---
@@ -366,7 +366,7 @@ make test
 make build
 
 # Build Docker image
-make docker-build IMG=my-registry/grafana-operator:dev
+make docker-build IMG=my-registry/grafana-cloud-operator:dev
 
 # Run locally against your current kubeconfig
 go run .
@@ -377,7 +377,7 @@ go run .
 ## Project structure
 
 ```
-grafana-operator/
+grafana-cloud-operator/
 ├── api/v1alpha1/           # CRD type definitions
 ├── controller/             # Reconciler logic for each resource type
 ├── internal/

@@ -16,8 +16,6 @@ spec:
         app.kubernetes.io/name: grafana-cloud-operator
     spec:
       serviceAccountName: grafana-cloud-operator
-      imagePullSecrets:
-        - name: ghcr-pull-secret
       securityContext:
         runAsNonRoot: true
         seccompProfile:
