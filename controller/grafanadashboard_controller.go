@@ -192,15 +192,15 @@ func (r *GrafanaDashboardReconciler) handleDashboardDelete(ctx context.Context, 
 
 	uid := grafanautil.GenerateStableUID(req.Namespace, req.Name)
 
-	// Double check CR is really gone and was created by us
-	var deleted monitoringv1alpha1.GrafanaDashboard
-	err := r.Get(ctx, req.NamespacedName, &deleted)
-	if err == nil {
-		if deleted.Spec.DryRun || deleted.Labels["createdby"] != "operator" {
-			logger.Info("⚠️ Skipping delete: dashboard exists or not created by operator", "name", deleted.Name)
+	// If the CR still exists (e.g. finalizer path), only delete if it was created by the operator
+	var existing monitoringv1alpha1.GrafanaDashboard
+	if err := r.Get(ctx, req.NamespacedName, &existing); err == nil {
+		if existing.Spec.DryRun || existing.Labels["createdby"] != "operator" {
+			logger.Info("⚠️ Skipping delete: dashboard not created by operator or dry-run", "name", existing.Name)
 			return ctrl.Result{}, nil
 		}
 	}
+	// CR is gone (NotFound) or confirmed operator-owned — proceed with Grafana delete
 
 	grafanaURL := os.Getenv("GRAFANA_CLOUD_URL")
 	apiKey := os.Getenv("GRAFANA_CLOUD_API_KEY")

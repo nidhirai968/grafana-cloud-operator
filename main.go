@@ -35,7 +35,8 @@ func init() {
 
 func main() {
 	flag.Parse()
-	ctrl.SetLogger(zap.New(zap.UseDevMode(true)))
+	devMode := os.Getenv("ZAP_DEV_MODE") == "true"
+	ctrl.SetLogger(zap.New(zap.UseDevMode(devMode)))
 
 	// Handle CLI generation
 	if *genAlert {

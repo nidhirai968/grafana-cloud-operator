@@ -307,7 +307,11 @@ func (r *GrafanaSLOReconciler) Reconcile(ctx context.Context, req ctrl.Request) 
 		logger.Info("✏️ Updated SLO in Grafana", "uid", uid)
 	} else {
 		err = createSLOInGrafana(grafanaURL, apiKey, payloadBytes)
-		logger.Info("🆕 Created new SLO in Grafana", "uid", uid)
+		if err != nil {
+			logger.Error(err, "Failed to create SLO in Grafana", "uid", uid)
+		} else {
+			logger.Info("🆕 Created new SLO in Grafana", "uid", uid)
+		}
 	}
 	if err != nil {
 		logger.Error(err, "failed to sync SLO")

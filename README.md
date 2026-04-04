@@ -2,6 +2,8 @@
 
 A Kubernetes operator that manages **Grafana Cloud dashboards, alert rules, and SLOs as code** — using CRDs and GitOps. Define your observability resources in YAML alongside your service, and the operator keeps Grafana Cloud in sync.
 
+> **Note:** This project is not affiliated with or endorsed by Grafana Labs. It is an independent open-source tool that uses the Grafana Cloud public API. For the official Grafana Labs operator, see [grafana/grafana-operator](https://github.com/grafana/grafana-operator).
+
 ---
 
 ## Who is this for?
@@ -338,7 +340,8 @@ The operator is configured via environment variables on the deployment:
 | `GRAFANA_CLOUD_URL` | Yes | — | Your Grafana Cloud instance URL |
 | `GRAFANA_CLOUD_API_KEY` | Yes | — | Grafana Cloud API key (Editor or Admin) |
 | `CLUSTER_ID` | Yes | — | Unique identifier for this cluster |
-| `GRAFANA_OPERATOR_RECONCILE_INTERVAL` | No | `1h` | How often to run orphan cleanup |
+| `GRAFANA_OPERATOR_RECONCILE_INTERVAL` | No | `1h` | How often to run orphan cleanup for alerts and dashboards. Note: SLO orphan cleanup is hard-coded to 1h in v1.0 and does not read this variable. |
+| `ZAP_DEV_MODE` | No | `false` | Set to `true` for human-readable dev logs. Leave unset (or `false`) in production for structured JSON output. |
 
 ---
 
