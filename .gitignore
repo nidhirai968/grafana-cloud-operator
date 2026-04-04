@@ -1,0 +1,22 @@
+bin/
+*.exe
+*.test
+*.out
+
+# Go build cache
+/vendor/
+
+# IDE
+.idea/
+.vscode/
+*.swp
+*.swo
+
+# Secrets - never commit these
+*.env
+.env
+
+# Generated alert/SLO YAMLs from CLI tool (output/, not test fixtures)
+output/*-alert.yaml
+output/*-slo.yaml
+blog-post.md

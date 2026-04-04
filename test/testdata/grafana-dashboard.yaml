@@ -1,0 +1,54 @@
+apiVersion: monitoring.grafana-operator.io/v1alpha1
+kind: GrafanaDashboard
+metadata:
+  name: operator-test-dashboard
+  namespace: default
+spec:
+  title: Operator Test Dashboard
+  folder: operator-test
+  dryRun: false
+  labels:
+    team: sre
+    app: grafana-operator-test
+  json: |
+    {
+      "id": null,
+      "uid": "operator-test-dashboard",
+      "title": "Operator Test Dashboard",
+      "timezone": "browser",
+      "schemaVersion": 37,
+      "version": 1,
+      "panels": [
+        {
+          "id": 1,
+          "type": "stat",
+          "title": "Operator Status",
+          "description": "Dashboard created and managed by grafana-operator. Edit this YAML to update it.",
+          "gridPos": { "x": 0, "y": 0, "w": 8, "h": 4 },
+          "options": {
+            "reduceOptions": { "calcs": ["lastNotNull"] },
+            "orientation": "auto",
+            "textMode": "auto",
+            "colorMode": "background"
+          },
+          "datasource": { "type": "datasource", "uid": "-- Grafana --" },
+          "targets": [
+            {
+              "refId": "A",
+              "datasource": { "type": "datasource", "uid": "-- Grafana --" },
+              "queryType": "randomWalk"
+            }
+          ]
+        },
+        {
+          "id": 2,
+          "type": "text",
+          "title": "About this dashboard",
+          "gridPos": { "x": 8, "y": 0, "w": 16, "h": 4 },
+          "options": {
+            "mode": "markdown",
+            "content": "## Managed by grafana-operator\n\nThis dashboard was provisioned from a `GrafanaDashboard` Kubernetes resource.\n\n- ✅ Drift correction: manual edits are reverted automatically\n- ✅ Lifecycle coupling: deleting the YAML deletes this dashboard\n- ✅ Git history: all changes tracked in version control"
+          }
+        }
+      ]
+    }

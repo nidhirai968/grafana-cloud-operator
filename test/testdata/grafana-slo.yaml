@@ -1,0 +1,35 @@
+apiVersion: monitoring.grafana-operator.io/v1alpha1
+kind: GrafanaSLO
+metadata:
+  name: api-availability-slo
+  namespace: default
+spec:
+  title: API Availability
+  description: "Service Level Objective for API availability - managed by grafana-operator"
+  target: 99.9
+  timeWindow: "30d"
+  labels:
+    team: sre
+    app: grafana-operator-test
+    service_name: api
+    team_name: sre
+  grouping:
+    - cluster
+    - namespace
+  indicator:
+    type: ratio
+    source: grafanacloud-prom
+    params:
+      good: "sum(rate(http_requests_total{status=~\"2..\"}[5m]))"
+      total: "sum(rate(http_requests_total[5m]))"
+  alert:
+    enabled: true
+    burnRateRules:
+      - shortWindow: "5m"
+        longWindow: "1h"
+        threshold: 0.1
+      - shortWindow: "30m"
+        longWindow: "6h"
+        threshold: 0.05
+  disableAlert: false
+  dryRun: false

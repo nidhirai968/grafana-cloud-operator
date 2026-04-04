@@ -1,0 +1,34 @@
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: grafana-cloud-operator-role
+rules:
+  # Read and manage the operator's own CRDs
+  - apiGroups: ["monitoring.grafana-operator.io"]
+    resources:
+      - grafanaalertrules
+      - grafanadashboards
+      - grafanaslos
+    verbs: ["get", "list", "watch", "update", "patch"]
+  - apiGroups: ["monitoring.grafana-operator.io"]
+    resources:
+      - grafanaalertrules/status
+      - grafanadashboards/status
+      - grafanaslos/status
+    verbs: ["get", "update", "patch"]
+  - apiGroups: ["monitoring.grafana-operator.io"]
+    resources:
+      - grafanaalertrules/finalizers
+      - grafanadashboards/finalizers
+      - grafanaslos/finalizers
+    verbs: ["update"]
+
+  # Leader election
+  - apiGroups: ["coordination.k8s.io"]
+    resources: ["leases"]
+    verbs: ["get", "list", "watch", "create", "update", "patch", "delete"]
+
+  # Events
+  - apiGroups: [""]
+    resources: ["events"]
+    verbs: ["create", "patch"]

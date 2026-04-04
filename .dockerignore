@@ -1,0 +1,27 @@
+# Git
+.git/
+.gitignore
+
+# CI/CD
+.github/
+
+# Test files only (test/ package is needed by main.go for dry-run mode)
+*_test.go
+
+# Docs
+*.md
+LICENSE
+CONTRIBUTING.md
+
+# IDE
+.idea/
+.vscode/
+*.swp
+*.swo
+
+# Local build output
+bin/
+
+# Env files
+*.env
+.env

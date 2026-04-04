@@ -1,0 +1,58 @@
+apiVersion: monitoring.grafana-operator.io/v1alpha1
+kind: GrafanaAlertRule
+metadata:
+  name: operator-test-alert
+  namespace: default
+spec:
+  title: Operator Test Alert - always fires
+  folder: operator-test
+  group: operator-test-group
+  condition: B
+  interval: 1m
+  noDataState: OK
+  execErrState: Error
+  for: 0s
+  labels:
+    team: sre
+    app: grafana-operator-test
+  annotations:
+    summary: "Test alert created by the grafana-operator to verify provisioning works"
+  pause: false
+  dryRun: false
+  data:
+    # A: Math expression — returns a constant scalar of 1 (no datasource needed)
+    - refId: A
+      datasourceUid: __expr__
+      model:
+        type: math
+        refId: A
+        expression: "1"
+        intervalMs: 1000
+        maxDataPoints: 43200
+      relativeTimeRange:
+        from: 600
+        to: 0
+    # B: Threshold directly on the scalar — fires when value > 0 (always true)
+    - refId: B
+      datasourceUid: __expr__
+      model:
+        type: threshold
+        refId: B
+        expression: A
+        conditions:
+          - type: query
+            evaluator:
+              type: gt
+              params: [0]
+            operator:
+              type: and
+            reducer:
+              type: last
+              params: []
+            query:
+              params: [B]
+        intervalMs: 1000
+        maxDataPoints: 43200
+      relativeTimeRange:
+        from: 600
+        to: 0
