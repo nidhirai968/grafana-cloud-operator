@@ -41,6 +41,10 @@ type GrafanaAlertRuleStatus struct {
 
 //+kubebuilder:object:root=true
 //+kubebuilder:subresource:status
+//+kubebuilder:printcolumn:name="Synced",type=boolean,JSONPath=`.status.synced`
+//+kubebuilder:printcolumn:name="Message",type=string,JSONPath=`.status.message`,priority=1
+//+kubebuilder:printcolumn:name="Last Sync",type=date,JSONPath=`.status.lastSync`
+//+kubebuilder:printcolumn:name="Age",type=date,JSONPath=`.metadata.creationTimestamp`
 
 type GrafanaAlertRule struct {
 	metav1.TypeMeta   `json:",inline" yaml:",inline"` //nolint:revive

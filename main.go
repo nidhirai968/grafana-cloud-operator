@@ -1,14 +1,9 @@
 package main
 
 import (
-	"bytes"
 	"flag"
+	"fmt"
 	"os"
-
-	"github.com/nidhirai968/grafana-cloud-operator/api/v1alpha1"
-	"github.com/nidhirai968/grafana-cloud-operator/controller"
-	"github.com/nidhirai968/grafana-cloud-operator/internal/clitool"
-	"github.com/nidhirai968/grafana-cloud-operator/test"
 
 	"k8s.io/apimachinery/pkg/runtime"
 	utilruntime "k8s.io/apimachinery/pkg/util/runtime"
@@ -16,16 +11,17 @@ import (
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/healthz"
 	"sigs.k8s.io/controller-runtime/pkg/log/zap"
+	metricsserver "sigs.k8s.io/controller-runtime/pkg/metrics/server"
+
+	"github.com/nidhirai968/grafana-cloud-operator/api/v1alpha1"
+	"github.com/nidhirai968/grafana-cloud-operator/controller"
+	"github.com/nidhirai968/grafana-cloud-operator/internal/clitool"
+	"github.com/nidhirai968/grafana-cloud-operator/internal/dryrun"
 )
 
 var (
 	scheme   = runtime.NewScheme()
 	setupLog = ctrl.Log.WithName("setup")
-	genAlert = flag.Bool("generate-alert", false, "Generate a new GrafanaAlertRule YAML file interactively")
-	genDash  = flag.Bool("generate-dashboard", false,
-		"Generate a new GrafanaDashboard YAML file interactively (coming soon)",
-	)
-	genSLO = flag.Bool("generate-slo", false, "Generate a new GrafanaSLO YAML file interactively")
 )
 
 func init() {
@@ -34,52 +30,49 @@ func init() {
 }
 
 func main() {
+	var (
+		genAlert      = flag.Bool("generate-alert", false, "Generate a GrafanaAlertRule YAML file interactively")
+		genSLO        = flag.Bool("generate-slo", false, "Generate a GrafanaSLO YAML file interactively")
+		dryRunFile    = flag.String("dry-run-file", "", "Print the Grafana payloads for the resources in this YAML file, without contacting Grafana or a cluster")
+		leaderElect   = flag.Bool("leader-elect", false, "Use leader election, so that only one replica syncs at a time")
+		metricsAddr   = flag.String("metrics-bind-address", ":8080", "Address for the Prometheus metrics endpoint; \"0\" disables it")
+		probeAddr     = flag.String("health-probe-bind-address", ":8081", "Address for the /healthz and /readyz probes")
+		leaderElectNS = flag.String("leader-election-namespace", "", "Namespace for the leader election lease; defaults to the operator's own namespace")
+	)
 	flag.Parse()
-	devMode := os.Getenv("ZAP_DEV_MODE") == "true"
-	ctrl.SetLogger(zap.New(zap.UseDevMode(devMode)))
+	ctrl.SetLogger(zap.New(zap.UseDevMode(os.Getenv("ZAP_DEV_MODE") == "true")))
 
-	// Handle CLI generation
-	if *genAlert {
+	switch {
+	case *genAlert:
 		clitool.GenerateAlertYAML()
-		os.Exit(0)
-	}
-	if *genDash {
-		// Future support for dashboard generation
-		setupLog.Info("🚧 Dashboard generator not implemented yet")
-		os.Exit(0)
-	}
-	if *genSLO {
+		return
+	case *genSLO:
 		clitool.GenerateSLOYAML()
-		os.Exit(0)
+		return
 	}
 
-	// Dry-run mode for local testing
-	dryRunFile := os.Getenv("TEST_LOCAL_ALERT_FILE")
-	if dryRunFile != "" {
-		data, err := os.ReadFile(dryRunFile)
-		if err != nil {
-			setupLog.Error(err, "failed to read dry-run file")
+	// TEST_LOCAL_ALERT_FILE is the older name for --dry-run-file.
+	if *dryRunFile == "" {
+		*dryRunFile = os.Getenv("TEST_LOCAL_ALERT_FILE")
+	}
+	if *dryRunFile != "" {
+		if err := dryrun.RunFile(*dryRunFile, os.Stdout); err != nil {
+			fmt.Fprintln(os.Stderr, "dry run failed:", err)
 			os.Exit(1)
 		}
-
-		switch {
-		case bytes.Contains(data, []byte("kind: GrafanaDashboard")):
-			test.RunDashboardDryRunFromFile(dryRunFile, scheme)
-		case bytes.Contains(data, []byte("kind: GrafanaAlertRule")):
-			test.RunDryRunFromFile(dryRunFile, scheme)
-		case bytes.Contains(data, []byte("kind: GrafanaSLO")):
-			test.RunSLODryRunFromFile(dryRunFile, scheme)
-		default:
-			setupLog.Error(nil, "unrecognized kind in dry-run file")
-			os.Exit(1)
-		}
-		os.Exit(0)
+		return
 	}
 
-	// Start controller manager
 	mgr, err := ctrl.NewManager(ctrl.GetConfigOrDie(), ctrl.Options{
-		Scheme:                 scheme,
-		HealthProbeBindAddress: ":8081",
+		Scheme:                  scheme,
+		HealthProbeBindAddress:  *probeAddr,
+		LeaderElection:          *leaderElect,
+		LeaderElectionID:        "grafana-cloud-operator.monitoring.grafana-operator.io",
+		LeaderElectionNamespace: *leaderElectNS,
+		// Release the lease on shutdown so a new pod takes over at once
+		// during a rolling update instead of waiting for it to expire.
+		LeaderElectionReleaseOnCancel: true,
+		Metrics:                       metricsServerOptions(*metricsAddr),
 	})
 	if err != nil {
 		setupLog.Error(err, "unable to start manager")
@@ -95,33 +88,28 @@ func main() {
 		os.Exit(1)
 	}
 
-	if err := (&controller.GrafanaAlertRuleReconciler{
-		Client: mgr.GetClient(),
-		Scheme: mgr.GetScheme(),
-	}).SetupWithManager(mgr); err != nil {
-		setupLog.Error(err, "unable to create alert controller")
-		os.Exit(1)
+	setups := []struct {
+		name  string
+		setup func(ctrl.Manager) error
+	}{
+		{"GrafanaAlertRule", (&controller.GrafanaAlertRuleReconciler{Client: mgr.GetClient(), Scheme: mgr.GetScheme()}).SetupWithManager},
+		{"GrafanaDashboard", (&controller.GrafanaDashboardReconciler{Client: mgr.GetClient(), Scheme: mgr.GetScheme()}).SetupWithManager},
+		{"GrafanaSLO", (&controller.GrafanaSLOReconciler{Client: mgr.GetClient(), Scheme: mgr.GetScheme()}).SetupWithManager},
+	}
+	for _, s := range setups {
+		if err := s.setup(mgr); err != nil {
+			setupLog.Error(err, "unable to create controller", "kind", s.name)
+			os.Exit(1)
+		}
 	}
 
-	if err := (&controller.GrafanaDashboardReconciler{
-		Client: mgr.GetClient(),
-		Scheme: mgr.GetScheme(),
-	}).SetupWithManager(mgr); err != nil {
-		setupLog.Error(err, "unable to create dashboard controller")
-		os.Exit(1)
-	}
-
-	if err := (&controller.GrafanaSLOReconciler{
-		Client: mgr.GetClient(),
-		Scheme: mgr.GetScheme(),
-	}).SetupWithManager(mgr); err != nil {
-		setupLog.Error(err, "unable to create SLO controller")
-		os.Exit(1)
-	}
-
-	setupLog.Info("starting manager")
+	setupLog.Info("starting manager", "leaderElection", *leaderElect)
 	if err := mgr.Start(ctrl.SetupSignalHandler()); err != nil {
 		setupLog.Error(err, "problem running manager")
 		os.Exit(1)
 	}
+}
+
+func metricsServerOptions(addr string) metricsserver.Options {
+	return metricsserver.Options{BindAddress: addr}
 }

@@ -28,10 +28,19 @@ type GrafanaDashboardStatus struct {
 	// LastForceSyncAnnotation tracks the last value of the force-sync annotation
 	// so we can detect when it changes and trigger a re-sync.
 	LastForceSyncAnnotation string `json:"lastForceSyncAnnotation,omitempty"`
+	// +optional
+	// DashboardVersion is the Grafana version number of the last save made by
+	// the operator. A different version in Grafana means the dashboard was
+	// edited outside the operator, and it is restored on the next resync.
+	DashboardVersion int64 `json:"dashboardVersion,omitempty"`
 }
 
 // +kubebuilder:object:root=true
 // +kubebuilder:subresource:status
+// +kubebuilder:printcolumn:name="Synced",type=boolean,JSONPath=`.status.synced`
+// +kubebuilder:printcolumn:name="Message",type=string,JSONPath=`.status.message`,priority=1
+// +kubebuilder:printcolumn:name="Last Sync",type=date,JSONPath=`.status.lastSync`
+// +kubebuilder:printcolumn:name="Age",type=date,JSONPath=`.metadata.creationTimestamp`
 type GrafanaDashboard struct {
 	// revive:disable-next-line struct-tag
 	metav1.TypeMeta   `json:",inline" yaml:",inline"`

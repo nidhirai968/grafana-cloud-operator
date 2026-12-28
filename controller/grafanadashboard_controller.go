@@ -1,445 +1,250 @@
 package controller
 
 import (
-	"bytes"
 	"context"
-	"crypto/sha256"
 	"encoding/json"
 	"fmt"
-	"io"
-	"net/http"
-	"os"
-	"strconv"
+	"net/url"
 	"strings"
-	"time"
 
-	monitoringv1alpha1 "github.com/nidhirai968/grafana-cloud-operator/api/v1alpha1"
-	"github.com/nidhirai968/grafana-cloud-operator/internal/grafanautil"
-
-	"github.com/go-logr/logr"
-	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/log"
-	"sigs.k8s.io/controller-runtime/pkg/predicate"
+
+	monitoringv1alpha1 "github.com/nidhirai968/grafana-cloud-operator/api/v1alpha1"
+	"github.com/nidhirai968/grafana-cloud-operator/internal/grafanautil"
 )
 
+// dashboardSearchPageSize is the largest page Grafana's search API returns.
+const dashboardSearchPageSize = 5000
+
+// GrafanaDashboardReconciler syncs GrafanaDashboard CRs to Grafana dashboards.
 type GrafanaDashboardReconciler struct {
 	client.Client
 	Scheme *runtime.Scheme
 }
 
+// remoteDashboard is the part of GET /api/dashboards/uid/:uid the operator uses.
+type remoteDashboard struct {
+	Dashboard struct {
+		Tags    []any `json:"tags"`
+		Version int64 `json:"version"`
+	} `json:"dashboard"`
+}
+
 func (r *GrafanaDashboardReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
-	logger := log.FromContext(ctx).WithName("dashboard-reconciler")
+	logger := log.FromContext(ctx)
 
 	var dashboard monitoringv1alpha1.GrafanaDashboard
-	err := r.Get(ctx, req.NamespacedName, &dashboard)
-	if err != nil {
-		if apierrors.IsNotFound(err) {
-			// Handle delete logic
-			logger.Info("🗑️ CR not found, checking if Grafana dashboard needs deletion")
-			return r.handleDashboardDelete(ctx, req)
-		}
-		logger.Error(err, "unable to fetch GrafanaDashboard")
-		return ctrl.Result{}, err
+	if err := r.Get(ctx, req.NamespacedName, &dashboard); err != nil {
+		return ctrl.Result{}, client.IgnoreNotFound(err)
+	}
+	uid := grafanautil.GenerateStableUID(dashboard.Namespace, dashboard.Name)
+
+	if !dashboard.DeletionTimestamp.IsZero() {
+		return finishDeletion(ctx, r.Client, &dashboard, dashboard.Spec.DryRun, func(cfg grafanautil.Config) error {
+			return deleteDashboard(ctx, cfg, uid)
+		})
 	}
 
 	if dashboard.Spec.DryRun {
-		logger.Info("🧪 Dry run enabled, skipping creation", "dashboard", dashboard.Name)
+		logger.Info("dry run enabled, not syncing to Grafana")
 		return ctrl.Result{}, nil
 	}
 
-	grafanaURL := os.Getenv("GRAFANA_CLOUD_URL")
-	apiKey := os.Getenv("GRAFANA_CLOUD_API_KEY")
-	if grafanaURL == "" || apiKey == "" {
-		logger.Error(fmt.Errorf("missing config"), "GRAFANA_CLOUD_URL and/or GRAFANA_CLOUD_API_KEY not set")
-		return ctrl.Result{}, nil
+	fail := func(err error) (ctrl.Result, error) {
+		return finishWithError(ctx, r.Client, &dashboard, func(msg string) {
+			dashboard.Status.Synced = false
+			dashboard.Status.Message = msg
+			dashboard.Status.LastSync = metav1.Now()
+		}, err)
 	}
 
-	folderID, folderUID, err := grafanautil.ResolveOrCreateFolderUID(ctx, grafanaURL, apiKey, dashboard.Spec.Folder)
+	cfg, err := grafanautil.LoadConfig()
 	if err != nil {
-		logger.Error(err, "❌ Failed to resolve/create folder")
-		return ctrl.Result{}, nil
+		return fail(err)
+	}
+	dashboardJSON, err := BuildDashboardPayload(&dashboard, cfg.ClusterID)
+	if err != nil {
+		return fail(err)
+	}
+	if err := ensureFinalizer(ctx, r.Client, &dashboard); err != nil {
+		return ctrl.Result{}, err
 	}
 
-	if dashboard.Status.FolderUID != folderUID {
-		dashboard.Status.FolderUID = folderUID
-		if err := r.Status().Update(ctx, &dashboard); err != nil {
-			logger.Error(err, "⚠️ Failed to update FolderUID in status")
-			return ctrl.Result{}, nil
-		}
-		logger.Info("📁 Folder UID updated in status", "folderID", folderID, "folderUID", folderUID)
-	}
-
-	var dashboardJSON map[string]any
-	if err := json.Unmarshal([]byte(dashboard.Spec.Json), &dashboardJSON); err != nil {
-		logger.Error(err, "❌ Failed to decode dashboard JSON")
-		return ctrl.Result{}, nil
-	}
-
-	uid := grafanautil.GenerateStableUID(dashboard.Namespace, dashboard.Name)
-	dashboardJSON["uid"] = uid
-
-	// Add operator tag
-	if tags, ok := dashboardJSON["tags"].([]any); ok {
-		tags = append(tags, "createdby:operator")
-		dashboardJSON["tags"] = tags
-	} else {
-		dashboardJSON["tags"] = []any{"createdby:operator"}
-	}
-
-	// Add cluster tag if CLUSTER_ID is set
-	clusterID := os.Getenv("CLUSTER_ID")
-	if clusterID != "" {
-		if tags, ok := dashboardJSON["tags"].([]any); ok {
-			tags = append(tags, "cluster:"+clusterID)
-			dashboardJSON["tags"] = tags
-		} else {
-			dashboardJSON["tags"] = []any{"createdby:operator", "cluster:" + clusterID}
+	folderUID := ""
+	if strings.TrimSpace(dashboard.Spec.Folder) != "" {
+		if folderUID, err = grafanautil.ResolveOrCreateFolderUID(ctx, cfg, dashboard.Spec.Folder); err != nil {
+			return fail(err)
 		}
 	}
 
-	// Hash-based idempotency: skip if the spec hasn't changed since last sync.
-	// To force a re-sync (e.g. to revert manual UI drift), change any annotation:
-	//   kubectl annotate grafanadashboard <name> force-sync="$(date)" --overwrite
-	specHash := computeDashboardHash(dashboardJSON)
-	forceSync := dashboard.Annotations["force-sync"]
-	lastForceSync := dashboard.Status.LastForceSyncAnnotation
-	forceSyncTriggered := forceSync != "" && forceSync != lastForceSync
-
-	if dashboard.Status.DashboardHash == specHash && !forceSyncTriggered {
-		logger.Info("🔁 No change in dashboard spec, skipping sync", "uid", uid)
-		return ctrl.Result{}, nil
-	}
-	if forceSyncTriggered {
-		logger.Info("🔄 Force-sync annotation detected, re-uploading dashboard", "uid", uid)
-	}
-
-	// Before uploading, check cluster ownership if the dashboard already exists in Grafana
-	getURL := fmt.Sprintf("%s/api/dashboards/uid/%s", strings.TrimSuffix(grafanaURL, "/"), uid)
-	reqGet, _ := http.NewRequest("GET", getURL, nil)
-	reqGet.Header.Set("Authorization", "Bearer "+apiKey)
-	if respGet, err := http.DefaultClient.Do(reqGet); err == nil && respGet.StatusCode == 200 {
-		defer respGet.Body.Close()
-		existingBody, _ := io.ReadAll(respGet.Body)
-		var existingDashboard map[string]any
-		if err := json.Unmarshal(existingBody, &existingDashboard); err == nil {
-			if dashboardData, ok := existingDashboard["dashboard"].(map[string]any); ok {
-				if tags, ok := dashboardData["tags"].([]any); ok {
-					isOperatorCreated := false
-					belongsToCluster := false
-					for _, tag := range tags {
-						if tag == "createdby:operator" {
-							isOperatorCreated = true
-						}
-						if clusterID != "" && tag == "cluster:"+clusterID {
-							belongsToCluster = true
-						}
-					}
-					if isOperatorCreated && clusterID != "" && !belongsToCluster {
-						logger.Error(fmt.Errorf("ownership conflict"),
-							"❌ Dashboard exists but belongs to different cluster, refusing to overwrite",
-							"uid", uid)
-						return ctrl.Result{}, nil
-					}
-				}
-			}
+	// Look the dashboard up first. If the lookup fails for any reason other
+	// than "not found", stop: publishing uses overwrite, so skipping the
+	// ownership check could replace another cluster's dashboard.
+	var remote remoteDashboard
+	exists := true
+	err = cfg.Do(ctx, "GET", "/api/dashboards/uid/"+url.PathEscape(uid), nil, &remote)
+	switch {
+	case grafanautil.IsNotFound(err):
+		exists = false
+	case err != nil:
+		return fail(fmt.Errorf("check existing dashboard: %w", err))
+	default:
+		if o := grafanautil.OwnershipFromTags(remote.Dashboard.Tags, cfg.ClusterID); o != grafanautil.Owned {
+			return fail(grafanautil.NotOwnedError("dashboard", uid, o))
 		}
 	}
 
-	payload := map[string]any{
+	hash := computeHash(map[string]any{"dashboard": dashboardJSON, "folderUid": folderUID})
+	forceSync, forced := forceSyncRequested(&dashboard, dashboard.Status.LastForceSyncAnnotation)
+	// Every save in Grafana bumps the version, so a version other than the
+	// one this operator last wrote means someone edited the dashboard.
+	drifted := exists && remote.Dashboard.Version != dashboard.Status.DashboardVersion
+	if exists && dashboard.Status.Synced && dashboard.Status.DashboardHash == hash && !forced && !drifted {
+		logger.V(1).Info("dashboard unchanged")
+		return requeueAfterResync(), nil
+	}
+	if drifted && dashboard.Status.DashboardHash == hash {
+		logger.Info("dashboard was changed outside the operator, restoring it", "uid", uid)
+	}
+
+	var saved struct {
+		Version int64 `json:"version"`
+	}
+	err = cfg.Do(ctx, "POST", "/api/dashboards/db", map[string]any{
 		"dashboard": dashboardJSON,
 		"folderUid": folderUID,
 		"overwrite": true,
-	}
-
-	body, _ := json.Marshal(payload)
-	reqURL := fmt.Sprintf("%s/api/dashboards/db", strings.TrimSuffix(grafanaURL, "/"))
-	reqObj, _ := http.NewRequest("POST", reqURL, bytes.NewReader(body))
-	reqObj.Header.Set("Authorization", "Bearer "+apiKey)
-	reqObj.Header.Set("Content-Type", "application/json")
-
-	resp, err := http.DefaultClient.Do(reqObj)
+		"message":   "Synced by grafana-cloud-operator",
+	}, &saved)
 	if err != nil {
-		logger.Error(err, "❌ Grafana API call failed")
-		return ctrl.Result{}, nil
-	}
-	defer resp.Body.Close()
-
-	respBody, _ := io.ReadAll(resp.Body)
-	if resp.StatusCode >= 300 {
-		logger.Error(fmt.Errorf("status: %s", resp.Status), "Grafana API call failed", "response", string(respBody))
-		return ctrl.Result{}, nil
+		grafanautil.InvalidateFolder(cfg, dashboard.Spec.Folder)
+		return fail(fmt.Errorf("write dashboard: %w", err))
 	}
 
-	// Persist hash and force-sync annotation value so we skip on the next reconcile
-	dashboard.Status.DashboardHash = specHash
-	if forceSync != "" {
+	dashboard.Status.Synced = true
+	dashboard.Status.Message = "Synced to Grafana"
+	dashboard.Status.LastSync = metav1.Now()
+	dashboard.Status.FolderUID = folderUID
+	dashboard.Status.DashboardHash = hash
+	dashboard.Status.DashboardVersion = saved.Version
+	if forced {
 		dashboard.Status.LastForceSyncAnnotation = forceSync
 	}
 	if err := r.Status().Update(ctx, &dashboard); err != nil {
-		logger.Error(err, "⚠️ Failed to update dashboard status hash")
-		// Non-fatal: dashboard was synced, just might re-sync next time
+		return ctrl.Result{}, err
 	}
 
-	logger.Info("✅ Dashboard successfully synced", "dashboard", dashboard.Name)
-	return ctrl.Result{}, nil
+	logger.Info("dashboard synced to Grafana", "uid", uid, "version", saved.Version, "created", !exists)
+	return requeueAfterResync(), nil
 }
 
-func (r *GrafanaDashboardReconciler) handleDashboardDelete(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
-	logger := log.FromContext(ctx).WithName("dashboard-deleter")
-
-	uid := grafanautil.GenerateStableUID(req.Namespace, req.Name)
-
-	// If the CR still exists (e.g. finalizer path), only delete if it was created by the operator
-	var existing monitoringv1alpha1.GrafanaDashboard
-	if err := r.Get(ctx, req.NamespacedName, &existing); err == nil {
-		if existing.Spec.DryRun || existing.Labels["createdby"] != "operator" {
-			logger.Info("⚠️ Skipping delete: dashboard not created by operator or dry-run", "name", existing.Name)
-			return ctrl.Result{}, nil
-		}
+// BuildDashboardPayload returns the dashboard model sent to Grafana: the
+// user's JSON with the operator's UID and ownership tags. It makes no
+// network calls, so dry-run uses it to show exactly what would be sent.
+func BuildDashboardPayload(dashboard *monitoringv1alpha1.GrafanaDashboard, clusterID string) (map[string]any, error) {
+	var model map[string]any
+	if err := json.Unmarshal([]byte(dashboard.Spec.Json), &model); err != nil {
+		return nil, grafanautil.Permanent(fmt.Errorf("spec.json is not a valid JSON object: %w", err))
 	}
-	// CR is gone (NotFound) or confirmed operator-owned — proceed with Grafana delete
-
-	grafanaURL := os.Getenv("GRAFANA_CLOUD_URL")
-	apiKey := os.Getenv("GRAFANA_CLOUD_API_KEY")
-	clusterID := os.Getenv("CLUSTER_ID")
-	if grafanaURL == "" || apiKey == "" {
-		logger.Error(fmt.Errorf("missing config"), "GRAFANA_CLOUD_URL and/or GRAFANA_CLOUD_API_KEY not set")
-		return ctrl.Result{}, nil
+	if model == nil {
+		return nil, grafanautil.Permanent(fmt.Errorf("spec.json must be a JSON object"))
 	}
 
-	// Check if dashboard exists and belongs to this cluster before deleting
-	getURL := fmt.Sprintf("%s/api/dashboards/uid/%s", strings.TrimSuffix(grafanaURL, "/"), uid)
-	getReq, _ := http.NewRequest("GET", getURL, nil)
-	getReq.Header.Set("Authorization", "Bearer "+apiKey)
-
-	getResp, err := http.DefaultClient.Do(getReq)
-	if err != nil || getResp.StatusCode != 200 {
-		logger.Info("⚠️ Dashboard not found or failed to fetch, skipping delete", "uid", uid)
-		return ctrl.Result{}, nil
-	}
-	defer getResp.Body.Close()
-
-	// Parse dashboard to check tags
-	body, _ := io.ReadAll(getResp.Body)
-	var dashboardObj map[string]any
-	if err := json.Unmarshal(body, &dashboardObj); err != nil {
-		logger.Error(err, "❌ Failed to parse Grafana dashboard response")
-		return ctrl.Result{}, nil
+	model["uid"] = grafanautil.GenerateStableUID(dashboard.Namespace, dashboard.Name)
+	// A numeric id from another Grafana instance makes the save fail, and the
+	// version is managed by Grafana; the UID alone identifies the dashboard.
+	delete(model, "id")
+	delete(model, "version")
+	if title, _ := model["title"].(string); strings.TrimSpace(title) == "" {
+		model["title"] = dashboard.Spec.Title
 	}
 
-	// Check if dashboard was created by operator
-	dashboard, ok := dashboardObj["dashboard"].(map[string]any)
-	if !ok {
-		logger.Info("⚠️ Skipping delete: invalid dashboard format")
-		return ctrl.Result{}, nil
-	}
+	userTags, _ := model["tags"].([]any)
+	model["tags"] = grafanautil.WithOwnerTags(userTags, clusterID)
+	return model, nil
+}
 
-	tags, ok := dashboard["tags"].([]any)
-	if !ok {
-		logger.Info("⚠️ Skipping delete: dashboard has no tags")
-		return ctrl.Result{}, nil
-	}
+// deleteDashboard deletes the dashboard from Grafana if this cluster owns it.
+func deleteDashboard(ctx context.Context, cfg grafanautil.Config, uid string) error {
+	logger := log.FromContext(ctx)
+	path := "/api/dashboards/uid/" + url.PathEscape(uid)
 
-	isOperatorCreated := false
-	isSameCluster := false
-	for _, tag := range tags {
-		if tag == "createdby:operator" {
-			isOperatorCreated = true
-		}
-		if clusterID != "" && tag == "cluster:"+clusterID {
-			isSameCluster = true
-		}
+	var remote remoteDashboard
+	err := cfg.Do(ctx, "GET", path, nil, &remote)
+	if grafanautil.IsNotFound(err) {
+		return nil
 	}
-
-	if !isOperatorCreated {
-		logger.Info("⚠️ Skipping delete: not created by operator")
-		return ctrl.Result{}, nil
-	}
-
-	// Check if dashboard belongs to this cluster
-	if clusterID == "" {
-		logger.Error(fmt.Errorf("missing config"), "❌ CLUSTER_ID not set, refusing to delete dashboard")
-		return ctrl.Result{}, nil
-	}
-	if !isSameCluster {
-		logger.Info("⚠️ Skipping delete: dashboard belongs to different cluster",
-			"cluster", clusterID)
-		return ctrl.Result{}, nil
-	}
-
-	deleteURL := fmt.Sprintf("%s/api/dashboards/uid/%s", strings.TrimSuffix(grafanaURL, "/"), uid)
-	reqDelete, _ := http.NewRequest("DELETE", deleteURL, nil)
-	reqDelete.Header.Set("Authorization", "Bearer "+apiKey)
-
-	resp, err := http.DefaultClient.Do(reqDelete)
 	if err != nil {
-		logger.Error(err, "❌ Failed to delete dashboard")
-		return ctrl.Result{}, nil
+		return fmt.Errorf("check dashboard before delete: %w", err)
 	}
-	defer resp.Body.Close()
-
-	if resp.StatusCode == 404 {
-		logger.Info("⚠️ Dashboard not found or already deleted", "uid", uid)
-		return ctrl.Result{}, nil
+	if o := grafanautil.OwnershipFromTags(remote.Dashboard.Tags, cfg.ClusterID); o != grafanautil.Owned {
+		logger.Info("not deleting dashboard from Grafana", "uid", uid, "reason", o.String())
+		return nil
 	}
 
-	logger.Info("🗑️ Dashboard deleted from Grafana Cloud", "uid", uid)
-	return ctrl.Result{}, nil
+	if err := cfg.Do(ctx, "DELETE", path, nil, nil); err != nil && !grafanautil.IsNotFound(err) {
+		return fmt.Errorf("delete dashboard: %w", err)
+	}
+	logger.Info("dashboard deleted from Grafana", "uid", uid)
+	return nil
 }
 
-func (r *GrafanaDashboardReconciler) periodicOrphanedDashboardCleanup(ctx context.Context, interval time.Duration) {
-	logger := log.FromContext(ctx).WithName("periodic-orphaned-cleanup")
-	for {
-		r.cleanupOrphanedDashboards(ctx, logger)
-		time.Sleep(interval)
-	}
-}
+// cleanupOrphanedDashboards deletes dashboards this cluster created whose CR
+// no longer exists.
+func (r *GrafanaDashboardReconciler) cleanupOrphanedDashboards(ctx context.Context, cfg grafanautil.Config) {
+	logger := log.FromContext(ctx)
 
-func (r *GrafanaDashboardReconciler) cleanupOrphanedDashboards(ctx context.Context, logger logr.Logger) {
-	grafanaURL := os.Getenv("GRAFANA_CLOUD_URL")
-	apiKey := os.Getenv("GRAFANA_CLOUD_API_KEY")
-	clusterID := os.Getenv("CLUSTER_ID")
-	if grafanaURL == "" || apiKey == "" {
-		logger.Error(fmt.Errorf("missing config"), "GRAFANA_CLOUD_URL and/or GRAFANA_CLOUD_API_KEY not set")
+	type hit struct {
+		UID   string `json:"uid"`
+		Title string `json:"title"`
+		Tags  []any  `json:"tags"`
+	}
+	var hits []hit
+	for page := 1; ; page++ {
+		var batch []hit
+		path := fmt.Sprintf("/api/search?type=dash-db&tag=%s&limit=%d&page=%d",
+			url.QueryEscape(grafanautil.TagCreatedBy), dashboardSearchPageSize, page)
+		if err := cfg.Do(ctx, "GET", path, nil, &batch); err != nil {
+			logger.Error(err, "failed to list dashboards in Grafana")
+			return
+		}
+		hits = append(hits, batch...)
+		if len(batch) < dashboardSearchPageSize {
+			break
+		}
+	}
+
+	var crs monitoringv1alpha1.GrafanaDashboardList
+	if err := r.List(ctx, &crs); err != nil {
+		logger.Error(err, "failed to list GrafanaDashboard resources")
 		return
 	}
-	if clusterID == "" {
-		logger.Error(fmt.Errorf("missing config"), "CLUSTER_ID not set")
-		return
+	wanted := make(map[string]bool, len(crs.Items))
+	for _, cr := range crs.Items {
+		wanted[grafanautil.GenerateStableUID(cr.Namespace, cr.Name)] = true
 	}
 
-	// 1. List all dashboards in Grafana Cloud
-	listURL := fmt.Sprintf("%s/api/search?type=dash-db&limit=5000", strings.TrimSuffix(grafanaURL, "/"))
-	httpReq, _ := http.NewRequest("GET", listURL, nil)
-	httpReq.Header.Set("Authorization", "Bearer "+apiKey)
-
-	resp, err := http.DefaultClient.Do(httpReq)
-	if err != nil {
-		logger.Error(err, "Failed to list dashboards from Grafana Cloud")
-		return
-	}
-	defer resp.Body.Close()
-
-	if resp.StatusCode != 200 {
-		logger.Error(
-			fmt.Errorf("unexpected status code: %d", resp.StatusCode),
-			"Failed to list dashboards from Grafana Cloud",
-		)
-		return
-	}
-
-	body, _ := io.ReadAll(resp.Body)
-	var dashboardList []map[string]any
-	if err := json.Unmarshal(body, &dashboardList); err != nil {
-		logger.Error(err, "Failed to parse dashboard list from Grafana Cloud")
-		return
-	}
-
-	// 2. Build a set of UIDs for operator-created dashboards in Grafana Cloud (same cluster only)
-	operatorDashboardUIDs := make(map[string]struct{})
-	for _, dashboard := range dashboardList {
-		// Check if dashboard has the operator label
-		if tags, ok := dashboard["tags"].([]any); ok {
-			isOperatorCreated := false
-			isSameCluster := false
-			for _, tag := range tags {
-				if tag == "createdby:operator" {
-					isOperatorCreated = true
-				}
-				if tag == "cluster:"+clusterID {
-					isSameCluster = true
-				}
-			}
-			if !isOperatorCreated {
-				continue
-			}
-			// Only consider dashboards from the same cluster
-			if !isSameCluster {
-				continue
-			}
-		} else {
+	for _, h := range hits {
+		if h.UID == "" || wanted[h.UID] || grafanautil.OwnershipFromTags(h.Tags, cfg.ClusterID) != grafanautil.Owned {
 			continue
 		}
-
-		if uid, ok := dashboard["uid"].(string); ok {
-			operatorDashboardUIDs[uid] = struct{}{}
+		logger.Info("deleting orphaned dashboard", "uid", h.UID, "title", h.Title)
+		if err := deleteDashboard(ctx, cfg, h.UID); err != nil {
+			logger.Error(err, "failed to delete orphaned dashboard", "uid", h.UID)
 		}
 	}
-
-	if len(operatorDashboardUIDs) == 0 {
-		logger.Info("No operator-created dashboards found in Grafana Cloud")
-		return
-	}
-
-	// 3. List all GrafanaDashboard resources in the cluster
-	var dashboards monitoringv1alpha1.GrafanaDashboardList
-	if err := r.List(ctx, &dashboards); err != nil {
-		logger.Error(err, "Failed to list GrafanaDashboard resources in cluster")
-		return
-	}
-
-	// 4. Build a set of UIDs for existing GrafanaDashboard resources
-	clusterUIDs := make(map[string]struct{})
-	for _, d := range dashboards.Items {
-		uid := grafanautil.GenerateStableUID(d.Namespace, d.Name)
-		clusterUIDs[uid] = struct{}{}
-	}
-
-	// 5. For each operator-created dashboard in Grafana Cloud, delete if not present in cluster
-	for uid := range operatorDashboardUIDs {
-		if _, exists := clusterUIDs[uid]; exists {
-			continue
-		}
-		// Delete orphaned dashboard
-		deleteURL := fmt.Sprintf("%s/api/dashboards/uid/%s", strings.TrimSuffix(grafanaURL, "/"), uid)
-		delReq, _ := http.NewRequest("DELETE", deleteURL, nil)
-		delReq.Header.Set("Authorization", "Bearer "+apiKey)
-		delResp, err := http.DefaultClient.Do(delReq)
-		if err != nil {
-			logger.Error(err, "Failed to delete orphaned dashboard from Grafana Cloud", "uid", uid)
-			continue
-		}
-		delResp.Body.Close()
-		logger.Info("Deleted orphaned dashboard from Grafana Cloud", "uid", uid)
-	}
-}
-
-// computeDashboardHash returns a SHA256 hash of the dashboard JSON map.
-// Used to detect spec changes and skip unnecessary Grafana API calls.
-func computeDashboardHash(dashboard map[string]any) string {
-	b, _ := json.Marshal(dashboard)
-	h := sha256.Sum256(b)
-	return fmt.Sprintf("%x", h[:])
 }
 
 func (r *GrafanaDashboardReconciler) SetupWithManager(mgr ctrl.Manager) error {
-	// Use AnnotationChangedPredicate OR GenerationChangedPredicate so that both
-	// spec changes and annotation changes (e.g. force-sync) trigger a reconcile.
-	err := ctrl.NewControllerManagedBy(mgr).
+	if err := ctrl.NewControllerManagedBy(mgr).
 		For(&monitoringv1alpha1.GrafanaDashboard{}).
-		WithEventFilter(predicate.Or(
-			predicate.GenerationChangedPredicate{},
-			predicate.AnnotationChangedPredicate{},
-		)).
-		Complete(r)
-	if err != nil {
+		WithEventFilter(eventFilter()).
+		Complete(r); err != nil {
 		return err
 	}
-
-	// Start periodic orphaned dashboard cleanup
-	intervalStr := os.Getenv("GRAFANA_OPERATOR_RECONCILE_INTERVAL")
-	interval := time.Hour // default 1h
-	if intervalStr != "" {
-		if d, err := time.ParseDuration(intervalStr); err == nil {
-			interval = d
-		} else if mins, err := strconv.Atoi(intervalStr); err == nil {
-			interval = time.Duration(mins) * time.Minute
-		}
-	}
-	go r.periodicOrphanedDashboardCleanup(context.Background(), interval)
-
-	return nil
+	return addPeriodicCleanup(mgr, "dashboard-orphan-cleanup", r.cleanupOrphanedDashboards)
 }

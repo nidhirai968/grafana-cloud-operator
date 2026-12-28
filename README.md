@@ -53,13 +53,17 @@ Most teams end up with "dashboard drift" — someone edits a panel during an inc
 - Declarative `GrafanaAlertRule`, `GrafanaDashboard`, and `GrafanaSLO` CRDs
 - Auto-creates Grafana folders if they don't exist
 - Stable UID generation — no duplicate resources on re-deploy
-- Drift correction — reverts manual UI or API changes back to Git-defined state
+- Drift correction — every resource is checked against Grafana every 10 minutes; deleted resources are recreated and dashboards edited in the UI are restored (see [Drift correction](#drift-correction))
+- Sync status in `kubectl get` — see at a glance whether each resource is synced, and why not
+- Automatic retries with backoff when Grafana is briefly unavailable
+- Reliable deletes — a finalizer makes sure the Grafana resource is removed even if the operator was down when the CR was deleted
 - Force-sync annotation — trigger an immediate re-sync on any resource with `kubectl annotate`
 - Periodic orphan cleanup — removes Grafana resources whose CRDs no longer exist
 - Hash-based idempotency — skips API calls when nothing has changed
-- Dry-run mode for safe local testing
+- Offline dry-run — see exactly what would be sent to Grafana, without credentials or a cluster
 - Interactive CLI generator for alert and SLO YAMLs
 - Multi-cluster ownership model via labels/tags
+- Leader election, so running more than one replica is safe
 
 ---
 
@@ -117,11 +121,38 @@ spec:
   notificationSettings:
     receiver: "my-team-pagerduty"
   data:
+    # A: the error rate (5xx requests as a share of all requests)
     - refId: A
       datasourceUid: "grafanacloud-prom"
+      relativeTimeRange: { from: 600, to: 0 }
       model:
-        expr: 'rate(http_requests_total{status=~"5.."}[5m])'
         refId: A
+        expr: 'sum(rate(http_requests_total{status=~"5.."}[5m])) / sum(rate(http_requests_total[5m]))'
+    # B: reduce the series to a single number
+    - refId: B
+      datasourceUid: "__expr__"
+      model:
+        refId: B
+        type: reduce
+        expression: A
+        reducer: last
+    # C: the condition — fire when the error rate is above 5%
+    - refId: C
+      datasourceUid: "__expr__"
+      model:
+        refId: C
+        type: threshold
+        expression: B
+        conditions:
+          - evaluator: { type: gt, params: [0.05] }
+```
+
+`condition` must name one of the `refId`s in `data`. The operator checks this and reports the problem in the resource's status instead of sending an alert that Grafana would reject.
+
+Check what will be sent before applying, with no credentials needed:
+
+```bash
+go run . --dry-run-file my-alert.yaml
 ```
 
 ```bash
@@ -162,7 +193,11 @@ kubectl create secret generic grafana-operator-secret \
   -n grafana-operator-system
 ```
 
-> `CLUSTER_ID` is any string that uniquely identifies this cluster (e.g. `prod-us-east`, `staging`). It scopes resource ownership so multiple clusters can share one Grafana Cloud org safely.
+> `CLUSTER_ID` is any string that uniquely identifies this cluster (e.g. `prod-us-east`, `staging`). It scopes resource ownership so multiple clusters can share one Grafana Cloud org safely. It is required: without it the operator will not create, change or delete anything.
+
+If you prefer a file, copy `config/samples/secret.example.yaml`, fill it in, and `kubectl apply` it. Don't commit the filled-in copy.
+
+**API key permissions:** use a Grafana [service account](https://grafana.com/docs/grafana/latest/administration/service-accounts/) token with the **Editor** role. That is enough to manage folders, dashboards, alert rules and SLOs. Avoid Admin unless you need it.
 
 ### Step 4 — Deploy the operator
 
@@ -184,6 +219,33 @@ make deploy    # deploys RBAC + operator
 kubectl get pods -n grafana-operator-system
 # NAME                               READY   STATUS    RESTARTS   AGE
 # grafana-cloud-operator-xxxxxxxxx-xxxxx   1/1     Running   0          30s
+```
+
+### Step 6 — Check your resources are synced
+
+```bash
+kubectl get grafanaalertrules,grafanadashboards,grafanaslos -A
+# NAMESPACE    NAME              SYNCED   LAST SYNC   AGE
+# my-service   high-error-rate   true     2m          5m
+
+# Add -o wide to see the error message for anything that isn't synced
+kubectl get grafanaalertrules -A -o wide
+```
+
+### Uninstalling
+
+Each resource has a finalizer so that deleting it also deletes it from Grafana. Delete your Grafana resources (or the CRDs) **while the operator is still running**, then remove the operator:
+
+```bash
+kubectl delete grafanaalertrules,grafanadashboards,grafanaslos --all -A
+make undeploy
+make uninstall
+```
+
+If you remove the operator first, deletes will wait for it. To release them without cleaning up Grafana:
+
+```bash
+kubectl patch grafanadashboard <name> -n <namespace> --type=merge -p '{"metadata":{"finalizers":null}}'
 ```
 
 ---
@@ -261,17 +323,26 @@ spec:
     team: platform
 ```
 
+Notes on SLOs:
+
+- Only `ratio` indicators are supported.
+- `good` and `total` should be plain metric selectors, like `http_requests_total{status!~"5.."}`. Grafana adds `rate()` and `sum()` itself. If you write `sum(rate(metric[5m]))`, the operator strips that outer wrapping for you; anything more complex is sent unchanged.
+- `grouping` is sent as the SLO's group-by labels.
+- `alert.enabled: true` turns on Grafana's fast-burn and slow-burn alerts. Grafana sets their windows and thresholds itself, so `burnRateRules` is currently not sent to Grafana.
+
 ---
 
 ## Drift correction
 
 The operator enforces the desired state defined in your CRDs. The behaviour differs by resource type:
 
-**Dashboards** — can be freely edited in the Grafana UI. On the next reconcile (triggered by a CRD change or force-sync annotation), the operator overwrites the dashboard with the YAML-defined version. Manual edits are reverted.
+Every resource is checked against Grafana every 10 minutes (`GRAFANA_OPERATOR_RESYNC_INTERVAL`), as well as whenever its YAML changes.
 
-**Alert rules** — the Grafana provisioning API locks alert rules from UI editing entirely. The banner "This alert rule cannot be edited through the UI" is intentional — it enforces that all changes must go through Git. The force-sync annotation is still useful here for recovering a deleted rule or forcing a re-apply after a Grafana incident.
+**Dashboards** — can be edited in the Grafana UI, but edits are temporary. Grafana bumps a dashboard's version on every save; when the operator sees a version it didn't write, it restores the YAML-defined dashboard on the next check. A deleted dashboard is recreated.
 
-**SLOs** — the operator manages the SLO *definition* (target, time window, indicator queries, burn rate rules). Changes to the SLO definition via the Grafana UI will be reverted by force-sync. Note: Grafana auto-generates a companion SLO dashboard when an SLO is created — that dashboard is owned by Grafana, not the operator, so its panels are not managed or reverted.
+**Alert rules** — the Grafana provisioning API locks alert rules from UI editing entirely. The banner "This alert rule cannot be edited through the UI" is intentional — it enforces that all changes must go through Git. A rule deleted in Grafana is recreated on the next check.
+
+**SLOs** — the operator manages the SLO *definition* (target, time window, indicator queries). A deleted SLO is recreated on the next check; edits made in the UI are reverted the next time the YAML changes or on force-sync. Note: Grafana auto-generates a companion SLO dashboard when an SLO is created — that dashboard is owned by Grafana, not the operator, so its panels are not managed or reverted.
 
 To immediately re-sync any resource and revert manual drift:
 
@@ -322,12 +393,20 @@ go run . --generate-slo
 
 ## Local dry-run testing
 
-Test your YAML against the operator logic without touching Grafana Cloud:
+Print the exact payloads the operator would send to Grafana, and catch mistakes such as a `condition` that names no query. Dry-run never contacts Grafana or a cluster, even if your Grafana credentials are set in your shell.
 
 ```bash
-# Works for GrafanaAlertRule, GrafanaDashboard, and GrafanaSLO
-TEST_LOCAL_ALERT_FILE=path/to/my-alert.yaml go run .
+# Works for GrafanaAlertRule, GrafanaDashboard and GrafanaSLO,
+# and for files with several resources separated by ---
+go run . --dry-run-file path/to/my-alert.yaml
+
+# or
+make dry-run FILE=path/to/my-alert.yaml
 ```
+
+Folder UIDs are shown as a placeholder, since they are only known once the folder exists in Grafana. (`TEST_LOCAL_ALERT_FILE=... go run .` still works as an older spelling.)
+
+Setting `dryRun: true` in a resource's spec is different: the operator running in your cluster then skips that resource entirely.
 
 ---
 
@@ -338,16 +417,35 @@ The operator is configured via environment variables on the deployment:
 | Variable | Required | Default | Description |
 |---|---|---|---|
 | `GRAFANA_CLOUD_URL` | Yes | — | Your Grafana Cloud instance URL |
-| `GRAFANA_CLOUD_API_KEY` | Yes | — | Grafana Cloud API key (Editor or Admin) |
+| `GRAFANA_CLOUD_API_KEY` | Yes | — | Grafana service account token (Editor role) |
 | `CLUSTER_ID` | Yes | — | Unique identifier for this cluster |
-| `GRAFANA_OPERATOR_RECONCILE_INTERVAL` | No | `1h` | How often to run orphan cleanup for alerts and dashboards. Note: SLO orphan cleanup is hard-coded to 1h in v1.0 and does not read this variable. |
+| `GRAFANA_OPERATOR_RESYNC_INTERVAL` | No | `10m` | How often each resource is checked against Grafana for drift |
+| `GRAFANA_OPERATOR_RECONCILE_INTERVAL` | No | `1h` | How often Grafana is scanned for leftover resources whose CR no longer exists (alerts, dashboards and SLOs) |
 | `ZAP_DEV_MODE` | No | `false` | Set to `true` for human-readable dev logs. Leave unset (or `false`) in production for structured JSON output. |
+
+Command-line flags:
+
+| Flag | Default | Description |
+|---|---|---|
+| `--leader-elect` | `false` (`true` in `deployment.yaml`) | Only one replica syncs at a time. Needed if you run more than one replica. |
+| `--metrics-bind-address` | `:8080` | Prometheus metrics endpoint. `0` disables it. |
+| `--health-probe-bind-address` | `:8081` | `/healthz` and `/readyz` endpoints |
+| `--dry-run-file` | — | Print payloads for a YAML file and exit (see above) |
+
+---
+
+## Security
+
+- **Who can write to Grafana:** anyone who can create `GrafanaAlertRule`, `GrafanaDashboard` or `GrafanaSLO` resources, in any namespace, can create content in your Grafana org using the operator's API key. In a shared cluster, grant those permissions only to people you would trust with Grafana Editor access.
+- **The operator's own permissions** are limited to its three resource types, plus leases and events in its own namespace. It cannot read Secrets.
+- **The container** runs as non-root on a distroless image with a read-only filesystem and all Linux capabilities dropped.
+- **Reporting a vulnerability:** see [SECURITY.md](SECURITY.md).
 
 ---
 
 ## Multi-cluster setup
 
-Multiple clusters can point at the same Grafana Cloud org as long as each has a unique `CLUSTER_ID`. The operator tags every resource it creates with `createdby=operator` and `cluster=<CLUSTER_ID>`, and will never modify or delete resources owned by a different cluster.
+Multiple clusters can point at the same Grafana Cloud org as long as each has a unique `CLUSTER_ID`. The operator tags every resource it creates with `createdby=operator` and `cluster=<CLUSTER_ID>`, and will never modify or delete resources owned by a different cluster, or resources it did not create. If it cannot check who owns a resource (for example, Grafana returns an error), it does nothing and retries later. Labels you set in your YAML cannot override these two.
 
 ---
 
@@ -362,11 +460,20 @@ This operator solves a different problem: managing the **resources inside an exi
 ## Development
 
 ```bash
-# Run tests
+# Run tests (uses a fake Grafana API; no account needed)
 make test
+
+# Run vet, tests and the vulnerability check
+make check
+
+# Lint
+make lint
 
 # Build binary
 make build
+
+# Regenerate CRDs and deepcopy code after changing api/ types
+make manifests generate
 
 # Build Docker image
 make docker-build IMG=my-registry/grafana-cloud-operator:dev
@@ -385,12 +492,14 @@ grafana-cloud-operator/
 ├── controller/             # Reconciler logic for each resource type
 ├── internal/
 │   ├── clitool/            # Interactive YAML generators
-│   └── grafanautil/        # Shared Grafana API helpers (folder, UID)
+│   ├── dryrun/             # Offline payload rendering for --dry-run-file
+│   └── grafanautil/        # Grafana API client, ownership rules, folders, UIDs
 ├── config/
 │   ├── crd/bases/          # Generated CRD manifests
-│   ├── rbac/               # ServiceAccount, ClusterRole, ClusterRoleBinding
-│   └── manager/            # Deployment and Secret manifests
-├── test/                   # Local dry-run test harness
+│   ├── rbac/               # ServiceAccount, ClusterRole, leader election Role
+│   ├── manager/            # Namespace and Deployment
+│   └── samples/            # Secret template (not applied by make deploy)
+├── test/testdata/          # Example resources, checked by the test suite
 └── main.go
 ```
 

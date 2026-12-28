@@ -175,11 +175,21 @@ func GenerateAlertYAML() {
 		data = append(data, mustJSON(stepC))
 	}
 
+	// The condition must name a query that exists: C when the threshold step
+	// was added, otherwise the last query.
+	condition := "A"
+	switch {
+	case addC:
+		condition = "C"
+	case addB:
+		condition = "B"
+	}
+
 	// Final spec
 	spec := v1alpha1.GrafanaAlertRuleSpec{
 		Title:         title,
 		Folder:        folder,
-		Condition:     "C",
+		Condition:     condition,
 		DatasourceUID: datasourceUID,
 		Interval:      "1m",
 		For:           "5m",
@@ -187,8 +197,7 @@ func GenerateAlertYAML() {
 		ExecErrState:  "Error",
 		Data:          data,
 		Labels: map[string]string{
-			"team":      "sre",
-			"createdby": "operator",
+			"team": "sre",
 		},
 		Annotations: map[string]string{
 			"summary": summary,
