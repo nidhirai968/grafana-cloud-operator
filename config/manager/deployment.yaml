@@ -22,17 +22,29 @@ spec:
           type: RuntimeDefault
       containers:
         - name: manager
-          image: ghcr.io/nidhirai968/grafana-cloud-operator:latest
-          imagePullPolicy: Always
+          # Pinned to a release so every install runs the same code.
+          image: ghcr.io/nidhirai968/grafana-cloud-operator:v1.1.0
+          imagePullPolicy: IfNotPresent
+          args:
+            - --leader-elect
+          ports:
+            - name: metrics
+              containerPort: 8080
+            - name: probes
+              containerPort: 8081
           securityContext:
             allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
             capabilities:
               drop: ["ALL"]
           envFrom:
             - secretRef:
                 name: grafana-operator-secret
           env:
-            # Override reconcile interval if needed (default: 1h)
+            # How often each resource is checked against Grafana (default: 10m)
+            - name: GRAFANA_OPERATOR_RESYNC_INTERVAL
+              value: "10m"
+            # How often Grafana is scanned for leftovers whose CR is gone (default: 1h)
             - name: GRAFANA_OPERATOR_RECONCILE_INTERVAL
               value: "1h"
           resources:
@@ -45,13 +57,13 @@ spec:
           livenessProbe:
             httpGet:
               path: /healthz
-              port: 8081
+              port: probes
             initialDelaySeconds: 15
             periodSeconds: 20
           readinessProbe:
             httpGet:
               path: /readyz
-              port: 8081
+              port: probes
             initialDelaySeconds: 5
             periodSeconds: 10
       terminationGracePeriodSeconds: 10

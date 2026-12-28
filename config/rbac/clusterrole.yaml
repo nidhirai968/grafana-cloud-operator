@@ -23,11 +23,6 @@ rules:
       - grafanaslos/finalizers
     verbs: ["update"]
 
-  # Leader election
-  - apiGroups: ["coordination.k8s.io"]
-    resources: ["leases"]
-    verbs: ["get", "list", "watch", "create", "update", "patch", "delete"]
-
   # Events
   - apiGroups: [""]
     resources: ["events"]
