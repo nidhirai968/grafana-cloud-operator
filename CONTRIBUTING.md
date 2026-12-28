@@ -6,7 +6,7 @@ Thanks for your interest in contributing! This document covers how to get set up
 
 ### Prerequisites
 
-- Go 1.22+
+- Go 1.26+ (see `go.mod`)
 - `kubectl` + a local cluster (kind or minikube work fine)
 - A Grafana Cloud account (free tier is enough for most testing)
 - Docker (for building images)
@@ -22,7 +22,9 @@ go mod download
 ### Run the tests
 
 ```bash
-make test
+make test    # unit tests, using a fake Grafana API; no account needed
+make check   # vet + tests + vulnerability check
+make lint    # golangci-lint
 ```
 
 ### Run locally against a cluster
@@ -45,8 +47,8 @@ go run .
 
 The easiest place to start is open issues tagged `good first issue`. A few areas where help is especially welcome:
 
-- **Integration tests** — unit tests cover dry-run paths but integration tests against a real (or mocked) Grafana API would give much stronger coverage across all three controllers.
-- **HTTP client timeouts** — `http.DefaultClient` is used without timeouts; wrapping calls with a configured client with sensible defaults would improve resilience.
+- **Kubernetes Events** — emit `Synced` / `SyncFailed` events so problems show up in `kubectl describe`.
+- **Prometheus metrics** — counters for syncs and Grafana API latency.
 - **Helm chart** — a Helm chart for deploying the operator would make installation easier for most users.
 - **More SLO query types** — the SLO controller currently only supports `ratio` queries; adding `threshold` type support would broaden compatibility.
 
@@ -56,7 +58,7 @@ The easiest place to start is open issues tagged `good first issue`. A few areas
 
 1. Create a branch from `main`: `git checkout -b my-feature`
 2. Make your changes, including tests where appropriate
-3. Run `make test` and `go vet ./...` to ensure nothing is broken
+3. Run `make check` and `make lint` to ensure nothing is broken. If you changed anything in `api/`, run `make manifests generate` and commit the result (CI checks this)
 4. Open a pull request with a clear description of what changed and why
 5. Link any relevant issues
 
