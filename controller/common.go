@@ -81,21 +81,29 @@ func eventFilter() predicate.Predicate {
 }
 
 // ensureFinalizer adds the operator's finalizer if it is missing.
+//
+// It patches only the finalizer list. A full Update would send the whole
+// object back, and the Go types drop zero values such as "dryRun: false"
+// that the user wrote; that rewrites the spec, bumps the generation and
+// triggers an extra reconcile that writes to Grafana again.
 func ensureFinalizer(ctx context.Context, c client.Client, obj client.Object) error {
 	if controllerutil.ContainsFinalizer(obj, finalizerName) {
 		return nil
 	}
+	patch := client.MergeFrom(obj.DeepCopyObject().(client.Object))
 	controllerutil.AddFinalizer(obj, finalizerName)
-	return c.Update(ctx, obj)
+	return c.Patch(ctx, obj, patch)
 }
 
-// removeFinalizer removes the operator's finalizer, letting Kubernetes delete the CR.
+// removeFinalizer removes the operator's finalizer, letting Kubernetes
+// delete the CR. Like ensureFinalizer, it patches only the finalizer list.
 func removeFinalizer(ctx context.Context, c client.Client, obj client.Object) error {
 	if !controllerutil.ContainsFinalizer(obj, finalizerName) {
 		return nil
 	}
+	patch := client.MergeFrom(obj.DeepCopyObject().(client.Object))
 	controllerutil.RemoveFinalizer(obj, finalizerName)
-	return c.Update(ctx, obj)
+	return c.Patch(ctx, obj, patch)
 }
 
 // forceSyncRequested reports whether the force-sync annotation changed since

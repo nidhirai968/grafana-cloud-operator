@@ -133,9 +133,9 @@ spec:
               sloID:
                 type: string
               synced:
+                description: Synced is always written, so kubectl shows false rather
+                  than nothing.
                 type: boolean
-            required:
-            - synced
             type: object
         type: object
     served: true

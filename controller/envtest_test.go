@@ -27,6 +27,8 @@ import (
 	metricsserver "sigs.k8s.io/controller-runtime/pkg/metrics/server"
 
 	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"sigs.k8s.io/yaml"
 
 	"github.com/nidhirai968/grafana-cloud-operator/api/v1alpha1"
 	"github.com/nidhirai968/grafana-cloud-operator/internal/grafanautil"
@@ -129,6 +131,55 @@ func TestOperatorEndToEnd(t *testing.T) {
 			return alert.Status.Synced && dashboard.Status.Synced && slo.Status.Synced &&
 				hasFinalizer(alert) && hasFinalizer(dashboard) && hasFinalizer(slo)
 		})
+	})
+
+	// The examples are applied as raw YAML, like kubectl does, so they keep
+	// fields such as "dryRun: false" that the Go types would drop. The
+	// operator must never rewrite a user's spec: that bumps the generation
+	// and causes extra writes to Grafana.
+	t.Run("examples sync without the operator changing their spec", func(t *testing.T) {
+		files, _ := filepath.Glob(filepath.Join("..", "test", "testdata", "*.yaml"))
+		var examples []*unstructured.Unstructured
+		for _, f := range files {
+			data, err := os.ReadFile(f)
+			if err != nil {
+				t.Fatal(err)
+			}
+			u := &unstructured.Unstructured{}
+			if err := yaml.Unmarshal(data, &u.Object); err != nil {
+				t.Fatalf("%s: %v", f, err)
+			}
+			if err := c.Create(ctx, u); err != nil {
+				t.Fatalf("create %s: %v", f, err)
+			}
+			examples = append(examples, u)
+		}
+		eventually(t, "examples synced", func() bool {
+			for _, u := range examples {
+				if err := c.Get(ctx, client.ObjectKeyFromObject(u), u); err != nil {
+					return false
+				}
+				if synced, _, _ := unstructured.NestedBool(u.Object, "status", "synced"); !synced {
+					return false
+				}
+			}
+			return true
+		})
+		time.Sleep(2 * time.Second) // let any follow-up reconcile happen
+		for _, u := range examples {
+			_ = c.Get(ctx, client.ObjectKeyFromObject(u), u)
+			if u.GetGeneration() != 1 {
+				t.Errorf("%s: generation %d, want 1: the operator rewrote the spec", u.GetName(), u.GetGeneration())
+			}
+			if v, found, _ := unstructured.NestedBool(u.Object, "spec", "dryRun"); !found || v {
+				t.Errorf("%s: spec.dryRun=false was removed or changed", u.GetName())
+			}
+		}
+		for _, u := range examples {
+			if err := c.Delete(ctx, u); err != nil {
+				t.Fatal(err)
+			}
+		}
 	})
 
 	t.Run("orphan cleanup removes only this cluster's leftovers", func(t *testing.T) {

@@ -118,6 +118,8 @@ spec:
               message:
                 type: string
               synced:
+                description: Synced is always written, so kubectl shows false rather
+                  than nothing.
                 type: boolean
             type: object
         type: object

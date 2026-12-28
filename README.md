@@ -184,7 +184,7 @@ kubectl apply -f config/crd/bases/
 ### Step 3 — Create namespace and credentials
 
 ```bash
-kubectl create namespace grafana-operator-system
+kubectl apply -f config/manager/namespace.yaml
 
 kubectl create secret generic grafana-operator-secret \
   --from-literal=GRAFANA_CLOUD_URL=https://<your-instance>.grafana.net \

@@ -39,8 +39,10 @@ type GrafanaSLOStatus struct {
 	SLOID     string      `json:"sloID,omitempty"`
 	FolderUID string      `json:"folderUID,omitempty"`
 	LastSync  metav1.Time `json:"lastSync,omitempty"`
-	Synced    bool        `json:"synced"`
-	Message   string      `json:"message,omitempty"`
+	// Synced is always written, so kubectl shows false rather than nothing.
+	// +optional
+	Synced  bool   `json:"synced"`
+	Message string `json:"message,omitempty"`
 	// +optional
 	LastForceSyncAnnotation string `json:"lastForceSyncAnnotation,omitempty"`
 	// +optional

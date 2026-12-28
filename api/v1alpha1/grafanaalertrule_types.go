@@ -28,7 +28,9 @@ type GrafanaAlertRuleSpec struct {
 // GrafanaAlertRuleStatus defines the observed state of GrafanaAlertRule
 // +kubebuilder:object:generate=true
 type GrafanaAlertRuleStatus struct {
-	Synced   bool        `json:"synced,omitempty"`
+	// Synced is always written, so kubectl shows false rather than nothing.
+	// +optional
+	Synced   bool        `json:"synced"`
 	Message  string      `json:"message,omitempty"`
 	LastSync metav1.Time `json:"lastSync,omitempty"`
 	// +optional
