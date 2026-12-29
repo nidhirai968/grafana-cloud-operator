@@ -63,6 +63,9 @@ spec:
                   type: string
                 type: object
               title:
+                description: |-
+                  Title is the dashboard's title in Grafana. It is used only when the
+                  JSON in spec.json has no title of its own; otherwise the JSON title wins.
                 type: string
             required:
             - json

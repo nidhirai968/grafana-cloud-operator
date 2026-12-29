@@ -173,3 +173,67 @@ func TestDashboardCleanupDeletesOnlyOwnOrphans(t *testing.T) {
 		}
 	}
 }
+
+func TestDashboardTitleWarning(t *testing.T) {
+	cases := []struct {
+		name, specTitle, json string
+		warn                  bool
+	}{
+		{"titles match", "Overview", `{"title": "Overview"}`, false},
+		{"match after trimming", " Overview ", `{"title": "Overview "}`, false},
+		{"no title in JSON", "Overview", `{"panels": []}`, false},
+		{"empty title in JSON", "Overview", `{"title": ""}`, false},
+		{"no spec title", "", `{"title": "Overview"}`, false},
+		{"invalid JSON", "Overview", `{`, false},
+		{"titles differ", "Overview", `{"title": "Other"}`, true},
+	}
+	for _, tc := range cases {
+		d := &v1alpha1.GrafanaDashboard{Spec: v1alpha1.GrafanaDashboardSpec{Title: tc.specTitle, Json: tc.json}}
+		got := DashboardTitleWarning(d)
+		if (got != "") != tc.warn {
+			t.Errorf("%s: warning = %q, want warning: %v", tc.name, got, tc.warn)
+		}
+	}
+}
+
+func TestDashboardStatusWarnsWhenSpecTitleIsIgnored(t *testing.T) {
+	g := newFakeGrafana(t)
+	d := testDashboard()
+	c := newTestClient(t, d)
+	r := &GrafanaDashboardReconciler{Client: c}
+	mustReconcile(t, r, d)
+	refresh(t, c, d)
+	if d.Status.Message != "Synced to Grafana" {
+		t.Fatalf("unexpected message with matching titles: %q", d.Status.Message)
+	}
+
+	// Changing only spec.title leaves the payload unchanged, so nothing is
+	// re-uploaded, but the status must say the new title is ignored.
+	d.Spec.Title = "Renamed"
+	if err := c.Update(context.Background(), d); err != nil {
+		t.Fatal(err)
+	}
+	g.resetCalls()
+	mustReconcile(t, r, d)
+	if g.count("POST /api/dashboards/db") != 0 {
+		t.Errorf("payload unchanged but dashboard re-uploaded; calls: %v", g.calls)
+	}
+	refresh(t, c, d)
+	if !d.Status.Synced || !strings.Contains(d.Status.Message, `spec.title "Renamed" is ignored`) {
+		t.Errorf("status does not warn about the ignored title: %+v", d.Status)
+	}
+	if g.dashboards[dashboardUID()]["title"] != "Payments Overview" {
+		t.Errorf("Grafana title changed: %v", g.dashboards[dashboardUID()]["title"])
+	}
+
+	// Fixing the mismatch clears the warning.
+	d.Spec.Title = "Payments Overview"
+	if err := c.Update(context.Background(), d); err != nil {
+		t.Fatal(err)
+	}
+	mustReconcile(t, r, d)
+	refresh(t, c, d)
+	if d.Status.Message != "Synced to Grafana" {
+		t.Errorf("warning not cleared after titles match: %q", d.Status.Message)
+	}
+}

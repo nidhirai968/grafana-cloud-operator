@@ -15,7 +15,6 @@ import (
 
 	"github.com/nidhirai968/grafana-cloud-operator/api/v1alpha1"
 	"github.com/nidhirai968/grafana-cloud-operator/controller"
-	"github.com/nidhirai968/grafana-cloud-operator/internal/clitool"
 	"github.com/nidhirai968/grafana-cloud-operator/internal/dryrun"
 )
 
@@ -31,8 +30,6 @@ func init() {
 
 func main() {
 	var (
-		genAlert      = flag.Bool("generate-alert", false, "Generate a GrafanaAlertRule YAML file interactively")
-		genSLO        = flag.Bool("generate-slo", false, "Generate a GrafanaSLO YAML file interactively")
 		dryRunFile    = flag.String("dry-run-file", "", "Print the Grafana payloads for the resources in this YAML file, without contacting Grafana or a cluster")
 		leaderElect   = flag.Bool("leader-elect", false, "Use leader election, so that only one replica syncs at a time")
 		metricsAddr   = flag.String("metrics-bind-address", ":8080", "Address for the Prometheus metrics endpoint; \"0\" disables it")
@@ -41,15 +38,6 @@ func main() {
 	)
 	flag.Parse()
 	ctrl.SetLogger(zap.New(zap.UseDevMode(os.Getenv("ZAP_DEV_MODE") == "true")))
-
-	switch {
-	case *genAlert:
-		clitool.GenerateAlertYAML()
-		return
-	case *genSLO:
-		clitool.GenerateSLOYAML()
-		return
-	}
 
 	// TEST_LOCAL_ALERT_FILE is the older name for --dry-run-file.
 	if *dryRunFile == "" {

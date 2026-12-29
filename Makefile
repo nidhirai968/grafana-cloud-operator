@@ -17,7 +17,7 @@ ENVTEST_K8S_VERSION ?= 1.37.x
 LOCALBIN ?= $(CURDIR)/bin
 
 .PHONY: all help build test test-integration lint fmt vet vuln check generate manifests \
-	docker-build docker-buildx install uninstall deploy undeploy dry-run generate-alert generate-slo \
+	docker-build docker-buildx install uninstall deploy undeploy dry-run \
 	bundle bundle-validate bundle-build
 
 ##@ General
@@ -112,9 +112,3 @@ bundle-build: bundle ## Build the bundle image BUNDLE_IMG
 
 dry-run: ## Print the Grafana payloads for FILE without contacting Grafana
 	go run . --dry-run-file $(FILE)
-
-generate-alert: ## Interactively generate an alert YAML
-	go run . --generate-alert
-
-generate-slo: ## Interactively generate an SLO YAML
-	go run . --generate-slo

@@ -103,7 +103,19 @@ func (r *GrafanaDashboardReconciler) Reconcile(ctx context.Context, req ctrl.Req
 	// Every save in Grafana bumps the version, so a version other than the
 	// one this operator last wrote means someone edited the dashboard.
 	drifted := exists && remote.Dashboard.Version != dashboard.Status.DashboardVersion
+	syncedMessage := "Synced to Grafana"
+	if warning := DashboardTitleWarning(&dashboard); warning != "" {
+		syncedMessage += "; warning: " + warning
+	}
 	if exists && dashboard.Status.Synced && dashboard.Status.DashboardHash == hash && !forced && !drifted {
+		// A change to spec.title alone leaves the payload, and so the hash,
+		// unchanged; refresh the message so the title warning stays accurate.
+		if dashboard.Status.Message != syncedMessage {
+			dashboard.Status.Message = syncedMessage
+			if err := r.Status().Update(ctx, &dashboard); err != nil {
+				return ctrl.Result{}, err
+			}
+		}
 		logger.V(1).Info("dashboard unchanged")
 		return requeueAfterResync(), nil
 	}
@@ -126,7 +138,7 @@ func (r *GrafanaDashboardReconciler) Reconcile(ctx context.Context, req ctrl.Req
 	}
 
 	dashboard.Status.Synced = true
-	dashboard.Status.Message = "Synced to Grafana"
+	dashboard.Status.Message = syncedMessage
 	dashboard.Status.LastSync = metav1.Now()
 	dashboard.Status.FolderUID = folderUID
 	dashboard.Status.DashboardHash = hash
@@ -140,6 +152,25 @@ func (r *GrafanaDashboardReconciler) Reconcile(ctx context.Context, req ctrl.Req
 
 	logger.Info("dashboard synced to Grafana", "uid", uid, "version", saved.Version, "created", !exists)
 	return requeueAfterResync(), nil
+}
+
+// DashboardTitleWarning explains when spec.title is ignored: Grafana shows
+// the title inside spec.json, and spec.title is only used when the JSON has
+// none. It returns "" when there is nothing to warn about, including when
+// spec.json is invalid, which BuildDashboardPayload reports instead.
+func DashboardTitleWarning(dashboard *monitoringv1alpha1.GrafanaDashboard) string {
+	var model struct {
+		Title any `json:"title"`
+	}
+	if err := json.Unmarshal([]byte(dashboard.Spec.Json), &model); err != nil {
+		return ""
+	}
+	jsonTitle, _ := model.Title.(string)
+	specTitle := strings.TrimSpace(dashboard.Spec.Title)
+	if specTitle == "" || strings.TrimSpace(jsonTitle) == "" || strings.TrimSpace(jsonTitle) == specTitle {
+		return ""
+	}
+	return fmt.Sprintf("spec.title %q is ignored because spec.json sets title %q", specTitle, jsonTitle)
 }
 
 // BuildDashboardPayload returns the dashboard model sent to Grafana: the
