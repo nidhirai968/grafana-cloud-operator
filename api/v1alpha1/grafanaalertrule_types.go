@@ -5,24 +5,87 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 )
 
-// GrafanaAlertRuleSpec defines the desired state of GrafanaAlertRule
+// GrafanaAlertRuleSpec defines the desired state of GrafanaAlertRule.
+//
+// An alert is written in one of two forms:
+//   - simple: query, threshold and datasourceUid; the operator builds the
+//     Grafana query steps (query, reduce, threshold) itself.
+//   - full: data and condition, Grafana's own query model, for anything the
+//     simple form cannot express.
+//
 // +kubebuilder:object:generate=true
+// +kubebuilder:validation:XValidation:rule="has(self.query) || has(self.data)",message="set either query and threshold (simple form) or data and condition (full form)"
+// +kubebuilder:validation:XValidation:rule="!(has(self.query) && has(self.data))",message="query and data cannot both be set: use the simple form (query) or the full form (data), not both"
+// +kubebuilder:validation:XValidation:rule="has(self.query) == has(self.threshold)",message="query and threshold must be set together"
+// +kubebuilder:validation:XValidation:rule="!has(self.query) || has(self.datasourceUid)",message="datasourceUid is required with query"
+// +kubebuilder:validation:XValidation:rule="!has(self.query) || !has(self.condition)",message="condition is set automatically with query: remove it"
+// +kubebuilder:validation:XValidation:rule="!has(self.data) || has(self.condition)",message="condition is required with data"
+// +kubebuilder:validation:XValidation:rule="has(self.query) || (!has(self.reducer) && !has(self.queryRange))",message="reducer and queryRange only apply to the simple form (query)"
 type GrafanaAlertRuleSpec struct {
-	Title                string                `json:"title"`
-	Folder               string                `json:"folder"`
-	Group                string                `json:"group,omitempty"` // NEW
-	Condition            string                `json:"condition"`
-	DatasourceUID        string                `json:"datasourceUid,omitempty"` // optional: not needed for expression-only alerts
-	Interval             string                `json:"interval"`
-	NoDataState          string                `json:"noDataState"`
-	ExecErrState         string                `json:"execErrState"`
-	For                  string                `json:"for"`
-	Data                 []apiv1.JSON          `json:"data"`
+	Title  string `json:"title"`
+	Folder string `json:"folder"`
+	// Group is the Grafana rule group; defaults to the resource's name.
+	// +optional
+	Group string `json:"group,omitempty"`
+
+	// DatasourceUID is the UID of the datasource the simple form's query
+	// runs against. The full form sets a datasourceUid in each data entry.
+	// +optional
+	DatasourceUID string `json:"datasourceUid,omitempty"`
+	// Query is a PromQL or LogQL expression (simple form).
+	// +optional
+	// +kubebuilder:validation:MinLength=1
+	Query string `json:"query,omitempty"`
+	// Threshold is the value that fires the alert (simple form).
+	// +optional
+	Threshold *AlertThreshold `json:"threshold,omitempty"`
+	// Reducer turns the query result into one number per series before the
+	// threshold is applied (simple form). Defaults to last.
+	// +optional
+	// +kubebuilder:validation:Enum=last;mean;max;min;sum
+	Reducer string `json:"reducer,omitempty"`
+	// QueryRange is how far back each evaluation of the query looks, as a
+	// duration such as 10m (simple form). Defaults to 10m.
+	// +optional
+	QueryRange string `json:"queryRange,omitempty"`
+
+	// Condition is the refId in data whose result fires the alert (full form).
+	// +optional
+	Condition string `json:"condition,omitempty"`
+	// Data is Grafana's list of queries and expressions (full form).
+	// +optional
+	// +kubebuilder:validation:MinItems=1
+	// +kubebuilder:validation:items:Type=object
+	Data []apiv1.JSON `json:"data,omitempty"`
+
+	// Interval is how often the rule group is evaluated. Defaults to 1m.
+	// +optional
+	Interval string `json:"interval,omitempty"`
+	// For is how long the condition must hold before the alert fires.
+	// Defaults to 5m.
+	// +optional
+	For string `json:"for,omitempty"`
+	// NoDataState is the alert state when the query returns no data.
+	// Defaults to NoData.
+	// +optional
+	NoDataState string `json:"noDataState,omitempty"`
+	// ExecErrState is the alert state when the query fails. Defaults to Error.
+	// +optional
+	ExecErrState string `json:"execErrState,omitempty"`
+
 	Annotations          map[string]string     `json:"annotations,omitempty"`
 	Labels               map[string]string     `json:"labels,omitempty"`
 	NotificationSettings *NotificationSettings `json:"notificationSettings,omitempty"`
 	DryRun               bool                  `json:"dryRun,omitempty"`
-	Pause                bool                  `json:"pause,omitempty"` // NEW
+	Pause                bool                  `json:"pause,omitempty"`
+}
+
+// AlertThreshold fires the alert when the reduced query result is above
+// (gt) or below (lt) Value.
+type AlertThreshold struct {
+	// +kubebuilder:validation:Enum=gt;lt
+	Op    string  `json:"op"`
+	Value float64 `json:"value"`
 }
 
 // GrafanaAlertRuleStatus defines the observed state of GrafanaAlertRule

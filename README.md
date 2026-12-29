@@ -110,11 +110,12 @@ spec:
   title: "High Error Rate"
   folder: "my-service"
   datasourceUid: "grafanacloud-prom"
-  condition: "C"
-  interval: "1m"
+  # Fire when more than 5% of requests fail, for 5 minutes.
+  query: 'sum(rate(http_requests_total{status=~"5.."}[5m])) / sum(rate(http_requests_total[5m]))'
+  threshold:
+    op: gt
+    value: 0.05
   for: "5m"
-  noDataState: "NoData"
-  execErrState: "Error"
   labels:
     team: platform
     app: my-service
@@ -122,34 +123,9 @@ spec:
     summary: "Error rate above 5% for 5 minutes"
   notificationSettings:
     receiver: "my-team-pagerduty"
-  data:
-    # A: the error rate (5xx requests as a share of all requests)
-    - refId: A
-      datasourceUid: "grafanacloud-prom"
-      relativeTimeRange: { from: 600, to: 0 }
-      model:
-        refId: A
-        expr: 'sum(rate(http_requests_total{status=~"5.."}[5m])) / sum(rate(http_requests_total[5m]))'
-    # B: reduce the series to a single number
-    - refId: B
-      datasourceUid: "__expr__"
-      model:
-        refId: B
-        type: reduce
-        expression: A
-        reducer: last
-    # C: the condition — fire when the error rate is above 5%
-    - refId: C
-      datasourceUid: "__expr__"
-      model:
-        refId: C
-        type: threshold
-        expression: B
-        conditions:
-          - evaluator: { type: gt, params: [0.05] }
 ```
 
-`condition` must name one of the `refId`s in `data`. The operator checks this and reports the problem in the resource's status instead of sending an alert that Grafana would reject.
+The operator turns `query` and `threshold` into Grafana's query steps for you. For alerts this can't express, such as several queries or a SQL datasource, write Grafana's query model directly: see [Alert rule](#alert-rule).
 
 Check what will be sent before applying, with no credentials needed:
 
@@ -173,7 +149,7 @@ See `test/testdata/` for full working examples of alerts, dashboards, and SLOs.
 
 ### Step 1 — Prerequisites
 
-- Kubernetes cluster (1.24+)
+- Kubernetes cluster (1.26+)
 - `kubectl` configured against your cluster
 - Grafana Cloud account with an API key (Editor or Admin role)
 
@@ -256,6 +232,23 @@ kubectl patch grafanadashboard <name> -n <namespace> --type=merge -p '{"metadata
 
 ### Alert rule
 
+An alert is written in one of two forms. Kubernetes rejects a resource that mixes them or uses neither, when you apply it.
+
+**Simple form:** one PromQL or LogQL query and a threshold, as in the [quick start](#quick-start-30-second-example).
+
+| Field | Meaning | Default |
+|---|---|---|
+| `datasourceUid` | UID of the datasource the query runs against (see [Datasource UIDs](#datasource-uids)) | required |
+| `query` | A PromQL or LogQL expression | required |
+| `threshold.op` | `gt` fires when the value is above `threshold.value`; `lt` fires when it is below | required |
+| `threshold.value` | The number to compare against | required |
+| `reducer` | How each series is reduced to one number: `last`, `mean`, `max`, `min` or `sum` | `last` |
+| `queryRange` | How far back each evaluation looks | `10m` |
+
+The operator builds three steps from these: A runs the query, B reduces it, C applies the threshold and is the alert's condition. Dry-run shows them.
+
+**Full form:** Grafana's own query model, for anything the simple form can't express, such as several queries, maths between them, or datasources that don't use `expr` queries. This is the same alert as the quick start:
+
 ```yaml
 apiVersion: monitoring.grafana-operator.io/v1alpha1
 kind: GrafanaAlertRule
@@ -265,24 +258,54 @@ metadata:
 spec:
   title: "High Error Rate"
   folder: "my-service"
-  group: "my-service-alerts"
-  datasourceUid: "grafanacloud-prom"
   condition: "C"
-  interval: "1m"
   for: "5m"
-  noDataState: "NoData"
-  execErrState: "Error"
   labels:
     team: platform
-    app: my-service
-  annotations:
-    summary: "Error rate above 5% for 5 minutes"
-  notificationSettings:
-    receiver: "my-team-pagerduty"
   data:
+    # A: the error rate (5xx requests as a share of all requests)
     - refId: A
-      # ... Grafana alert query data blocks
+      datasourceUid: "grafanacloud-prom"
+      relativeTimeRange: { from: 600, to: 0 }
+      model:
+        refId: A
+        expr: 'sum(rate(http_requests_total{status=~"5.."}[5m])) / sum(rate(http_requests_total[5m]))'
+    # B: reduce the series to a single number
+    - refId: B
+      datasourceUid: "__expr__"
+      model:
+        refId: B
+        type: reduce
+        expression: A
+        reducer: last
+    # C: the condition — fire when the error rate is above 5%
+    - refId: C
+      datasourceUid: "__expr__"
+      model:
+        refId: C
+        type: threshold
+        expression: B
+        conditions:
+          - evaluator: { type: gt, params: [0.05] }
 ```
+
+`condition` must name one of the `refId`s in `data`.
+
+**Fields for both forms:**
+
+| Field | Meaning | Default |
+|---|---|---|
+| `title`, `folder` | The rule's title and the Grafana folder it lives in (created if missing) | required |
+| `group` | The Grafana rule group | the resource's name |
+| `interval` | How often the group is evaluated | `1m` |
+| `for` | How long the condition must hold before the alert fires | `5m` |
+| `noDataState` | State when the query returns no data, such as `NoData`, `Alerting` or `OK` | `NoData` |
+| `execErrState` | State when the query fails, such as `Error`, `Alerting` or `OK` | `Error` |
+| `labels`, `annotations` | Added to the rule; labels also drive notification policy routing | |
+| `notificationSettings.receiver` | Send straight to this contact point, bypassing notification policies | |
+| `pause` | Pause evaluation | `false` |
+
+`notificationSettings.policyName` is accepted but has no effect, and the status says so: Grafana routes alerts to notification policies by their labels, so set labels that match the policy.
 
 ### Dashboard
 

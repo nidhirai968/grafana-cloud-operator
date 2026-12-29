@@ -1,0 +1,47 @@
+apiVersion: monitoring.grafana-operator.io/v1alpha1
+kind: GrafanaAlertRule
+metadata:
+  name: high-error-rate
+spec:
+  title: High Error Rate
+  folder: my-service
+  datasourceUid: grafanacloud-prom
+  condition: C
+  interval: 1m
+  for: 5m
+  noDataState: NoData
+  execErrState: Error
+  labels:
+    team: platform
+    app: my-service
+  annotations:
+    summary: Error rate above 5% for 5 minutes
+  data:
+    # A: the error rate (5xx requests as a share of all requests)
+    - refId: A
+      datasourceUid: grafanacloud-prom
+      relativeTimeRange:
+        from: 600
+        to: 0
+      model:
+        refId: A
+        expr: 'sum(rate(http_requests_total{status=~"5.."}[5m])) / sum(rate(http_requests_total[5m]))'
+    # B: reduce the series to a single number
+    - refId: B
+      datasourceUid: __expr__
+      model:
+        refId: B
+        type: reduce
+        expression: A
+        reducer: last
+    # C: fire when the error rate is above 5%
+    - refId: C
+      datasourceUid: __expr__
+      model:
+        refId: C
+        type: threshold
+        expression: B
+        conditions:
+          - evaluator:
+              type: gt
+              params: [0.05]

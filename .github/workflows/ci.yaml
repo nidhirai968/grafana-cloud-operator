@@ -44,6 +44,11 @@ jobs:
       - name: Run integration test against a real API server
         run: make test-integration
 
+      # The oldest version the OLM bundle allows (minKubeVersion); older API
+      # servers reject the CRD's validation rules as too expensive.
+      - name: Run integration test against the oldest supported Kubernetes
+        run: make test-integration ENVTEST_K8S_VERSION=1.26.x
+
       - name: Check CRDs are up to date
         run: |
           make manifests generate

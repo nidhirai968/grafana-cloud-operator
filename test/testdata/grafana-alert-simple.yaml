@@ -1,0 +1,22 @@
+# The simple form: the operator builds Grafana's query, reduce and
+# threshold steps from query and threshold.
+apiVersion: monitoring.grafana-operator.io/v1alpha1
+kind: GrafanaAlertRule
+metadata:
+  name: operator-test-simple-alert
+  namespace: default
+spec:
+  title: Operator Test Alert - simple form
+  folder: operator-test
+  datasourceUid: grafanacloud-prom
+  query: vector(1)
+  threshold:
+    op: gt
+    value: 0
+  for: 1m
+  labels:
+    team: sre
+    app: grafana-operator-test
+  annotations:
+    summary: Always fires; used to test the simple alert form
+  dryRun: false

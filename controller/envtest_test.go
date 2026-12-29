@@ -14,6 +14,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -178,6 +179,52 @@ func TestOperatorEndToEnd(t *testing.T) {
 		for _, u := range examples {
 			if err := c.Delete(ctx, u); err != nil {
 				t.Fatal(err)
+			}
+		}
+	})
+
+	t.Run("the API server rejects alerts that mix or miss a form", func(t *testing.T) {
+		simple := func() map[string]any {
+			return map[string]any{
+				"title": "x", "folder": "x", "datasourceUid": "prom",
+				"query": "up", "threshold": map[string]any{"op": "gt", "value": 1},
+			}
+		}
+		data := []any{map[string]any{"refId": "A"}}
+		cases := map[string]struct {
+			edit    func(spec map[string]any)
+			wantErr string
+		}{
+			"neither form":             {func(s map[string]any) { delete(s, "query"); delete(s, "threshold") }, "set either query and threshold"},
+			"both forms":               {func(s map[string]any) { s["data"], s["condition"] = data, "A" }, "cannot both be set"},
+			"query without threshold":  {func(s map[string]any) { delete(s, "threshold") }, "must be set together"},
+			"query without datasource": {func(s map[string]any) { delete(s, "datasourceUid") }, "datasourceUid is required"},
+			"condition with query":     {func(s map[string]any) { s["condition"] = "C" }, "set automatically"},
+			"data without condition":   {func(s map[string]any) { delete(s, "query"); delete(s, "threshold"); s["data"] = data }, "condition is required"},
+			"reducer without query": {func(s map[string]any) {
+				delete(s, "query")
+				delete(s, "threshold")
+				s["data"], s["condition"], s["reducer"] = data, "A", "mean"
+			}, "only apply to the simple form"},
+			"unknown op":      {func(s map[string]any) { s["threshold"] = map[string]any{"op": "gte", "value": 1} }, "Unsupported value"},
+			"unknown reducer": {func(s map[string]any) { s["reducer"] = "median" }, "Unsupported value"},
+		}
+		for name, tc := range cases {
+			spec := simple()
+			tc.edit(spec)
+			u := &unstructured.Unstructured{Object: map[string]any{
+				"apiVersion": "monitoring.grafana-operator.io/v1alpha1", "kind": "GrafanaAlertRule",
+				"metadata": map[string]any{"name": "invalid", "namespace": "payments"},
+				"spec":     spec,
+			}}
+			err := c.Create(ctx, u)
+			if err == nil {
+				_ = c.Delete(ctx, u)
+				t.Errorf("%s: the API server accepted an invalid alert", name)
+				continue
+			}
+			if !strings.Contains(err.Error(), tc.wantErr) {
+				t.Errorf("%s: error %q does not mention %q", name, err, tc.wantErr)
 			}
 		}
 	})
