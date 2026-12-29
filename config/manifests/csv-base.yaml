@@ -18,7 +18,7 @@ spec:
     url: https://github.com/nidhirai968/grafana-cloud-operator
   maintainers:
     - name: Nidhi Rai
-      email: nidhirai968@gmail.com
+      email: toolsinfra@gmail.com
   maturity: alpha
   minKubeVersion: 1.24.0
   keywords:

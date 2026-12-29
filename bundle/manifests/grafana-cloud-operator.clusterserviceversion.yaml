@@ -346,7 +346,7 @@ spec:
   - name: Documentation
     url: https://github.com/nidhirai968/grafana-cloud-operator#readme
   maintainers:
-  - email: nidhirai968@gmail.com
+  - email: toolsinfra@gmail.com
     name: Nidhi Rai
   maturity: alpha
   minKubeVersion: 1.24.0
