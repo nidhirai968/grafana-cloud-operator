@@ -6,6 +6,8 @@ import (
 
 // GrafanaDashboardSpec defines the desired state of a dashboard
 type GrafanaDashboardSpec struct {
+	// Title is the dashboard's title in Grafana. It is used only when the
+	// JSON in spec.json has no title of its own; otherwise the JSON title wins.
 	Title  string            `json:"title"`
 	Folder string            `json:"folder,omitempty"`
 	Json   string            `json:"json"`

@@ -302,6 +302,8 @@ spec:
     }
 ```
 
+Grafana shows the `title` inside `json`. `spec.title` is used only when the JSON has no title of its own. If the two differ, the dashboard still syncs with the JSON title, and its status says `spec.title` is ignored (`kubectl get grafanadashboards -o wide` shows it). Dry-run reports the same warning.
+
 ### SLO
 
 ```yaml

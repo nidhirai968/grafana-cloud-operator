@@ -115,3 +115,25 @@ spec: {title: Two, json: '{"title":"Two"}'}
 		t.Errorf("unexpected results: %+v", results)
 	}
 }
+
+func TestRenderWarnsAboutIgnoredDashboardTitle(t *testing.T) {
+	y := `
+kind: GrafanaDashboard
+metadata: {name: one}
+spec: {title: Renamed, json: '{"title":"Original"}'}
+---
+kind: GrafanaDashboard
+metadata: {name: two}
+spec: {title: Same, json: '{"title":"Same"}'}
+`
+	results, err := Render([]byte(y), "c")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(results[0].Warnings) != 1 || !strings.Contains(results[0].Warnings[0], `spec.title "Renamed" is ignored`) {
+		t.Errorf("expected a title warning, got %v", results[0].Warnings)
+	}
+	if len(results[1].Warnings) != 0 {
+		t.Errorf("unexpected warnings for matching titles: %v", results[1].Warnings)
+	}
+}

@@ -25,6 +25,9 @@ type Result struct {
 	Kind    string         `json:"kind"`
 	Name    string         `json:"name"`
 	Payload map[string]any `json:"payload"`
+	// Warnings are problems that do not stop the sync, such as a
+	// dashboard's spec.title being overridden by the title in spec.json.
+	Warnings []string `json:"warnings,omitempty"`
 }
 
 // RunFile renders every resource in a YAML file (several documents separated
@@ -103,7 +106,11 @@ func renderOne(raw []byte, clusterID string) (Result, error) {
 			return Result{}, err
 		}
 		payload := map[string]any{"dashboard": model, "folderUid": placeholderFolderUID, "overwrite": true}
-		return Result{Kind: meta.Kind, Name: obj.Namespace + "/" + obj.Name, Payload: payload}, nil
+		result := Result{Kind: meta.Kind, Name: obj.Namespace + "/" + obj.Name, Payload: payload}
+		if warning := controller.DashboardTitleWarning(&obj); warning != "" {
+			result.Warnings = []string{warning}
+		}
+		return result, nil
 
 	case "GrafanaSLO":
 		var obj v1alpha1.GrafanaSLO
