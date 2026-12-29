@@ -9,6 +9,13 @@ updates:
         patterns: ["k8s.io/*", "sigs.k8s.io/*"]
       golang-x:
         patterns: ["golang.org/x/*"]
+    # A new k8s.io minor version (e.g. 0.37 -> 0.38) only builds once
+    # controller-runtime supports it. Dependabot still sends k8s.io patch
+    # updates and every controller-runtime update; when controller-runtime
+    # moves to a new k8s minor, bump the k8s.io modules with it by hand.
+    ignore:
+      - dependency-name: "k8s.io/*"
+        update-types: ["version-update:semver-minor", "version-update:semver-major"]
 
   - package-ecosystem: github-actions
     directory: /
