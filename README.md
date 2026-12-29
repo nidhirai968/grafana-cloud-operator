@@ -64,7 +64,6 @@ Most teams end up with "dashboard drift" — someone edits a panel during an inc
 - Periodic orphan cleanup — removes Grafana resources whose CRDs no longer exist
 - Hash-based idempotency — skips API calls when nothing has changed
 - Offline dry-run — see exactly what would be sent to Grafana, without credentials or a cluster
-- Interactive CLI generator for alert and SLO YAMLs
 - Multi-cluster ownership model via labels/tags
 - Leader election, so running more than one replica is safe
 
@@ -380,20 +379,6 @@ kind: GrafanaAlertRule
 
 ---
 
-## CLI generators
-
-Generate alert or SLO YAMLs interactively without writing them from scratch:
-
-```bash
-# Generate an alert YAML interactively
-go run . --generate-alert
-
-# Generate an SLO YAML interactively
-go run . --generate-slo
-```
-
----
-
 ## Local dry-run testing
 
 Print the exact payloads the operator would send to Grafana, and catch mistakes such as a `condition` that names no query. Dry-run never contacts Grafana or a cluster, even if your Grafana credentials are set in your shell.
@@ -461,7 +446,7 @@ This operator is deliberately narrower. It focuses on what Grafana Cloud teams n
 - **SLOs as code**, through the Grafana Cloud SLO app. At the time of writing, the official operator has no dedicated SLO resource.
 - **Cluster ownership**: every resource is tagged with the `CLUSTER_ID` that created it, and the operator never changes or deletes anything owned by another cluster or created by hand (see [Multi-cluster setup](#multi-cluster-setup)).
 - **Orphan cleanup**: Grafana resources whose CR no longer exists are removed, even if the operator was down when the CR was deleted.
-- **Offline tooling**: a dry-run that shows exactly what would be sent to Grafana, and CLI generators for alerts and SLOs.
+- **Offline dry-run**: shows exactly what would be sent to Grafana, without credentials or a cluster.
 
 If you need anything beyond dashboards, alert rules and SLOs, use the official operator. The two use different API groups (`grafana.integreatly.org` and `monitoring.grafana-operator.io`), so their CRDs can be installed in the same cluster. Both define a `GrafanaDashboard` kind, so in a cluster with both, use the full name with kubectl, for example `kubectl get grafanadashboards.monitoring.grafana-operator.io`.
 
@@ -504,7 +489,6 @@ grafana-cloud-operator/
 ├── api/v1alpha1/           # CRD type definitions
 ├── controller/             # Reconciler logic for each resource type
 ├── internal/
-│   ├── clitool/            # Interactive YAML generators
 │   ├── dryrun/             # Offline payload rendering for --dry-run-file
 │   └── grafanautil/        # Grafana API client, ownership rules, folders, UIDs
 ├── config/
