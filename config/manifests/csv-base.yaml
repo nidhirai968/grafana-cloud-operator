@@ -1,0 +1,110 @@
+# Hand-written part of the OLM ClusterServiceVersion. `make bundle` adds the
+# version, image, install strategy (from config/manager and config/rbac),
+# icon, examples (from config/samples) and checks the owned CRDs against
+# config/crd/bases. Edit this file, not bundle/.
+apiVersion: operators.coreos.com/v1alpha1
+kind: ClusterServiceVersion
+metadata:
+  annotations:
+    capabilities: Basic Install
+    categories: Monitoring
+    description: Manage Grafana Cloud dashboards, alert rules and SLOs as Kubernetes resources.
+    repository: https://github.com/nidhirai968/grafana-cloud-operator
+    support: https://github.com/nidhirai968/grafana-cloud-operator/issues
+spec:
+  displayName: Grafana Cloud Operator
+  provider:
+    name: nidhirai968
+    url: https://github.com/nidhirai968/grafana-cloud-operator
+  maintainers:
+    - name: Nidhi Rai
+      email: toolsinfra@gmail.com
+  maturity: alpha
+  minKubeVersion: 1.24.0
+  keywords:
+    - grafana
+    - grafana-cloud
+    - monitoring
+    - observability
+    - alerting
+    - slo
+    - dashboards
+    - gitops
+  links:
+    - name: Source
+      url: https://github.com/nidhirai968/grafana-cloud-operator
+    - name: Documentation
+      url: https://github.com/nidhirai968/grafana-cloud-operator#readme
+  installModes:
+    - type: OwnNamespace
+      supported: false
+    - type: SingleNamespace
+      supported: false
+    - type: MultiNamespace
+      supported: false
+    - type: AllNamespaces
+      supported: true
+  customresourcedefinitions:
+    owned:
+      - name: grafanaalertrules.monitoring.grafana-operator.io
+        version: v1alpha1
+        kind: GrafanaAlertRule
+        displayName: Grafana Alert Rule
+        description: A Grafana-managed alert rule, kept in sync with Grafana Cloud.
+      - name: grafanadashboards.monitoring.grafana-operator.io
+        version: v1alpha1
+        kind: GrafanaDashboard
+        displayName: Grafana Dashboard
+        description: A Grafana dashboard, kept in sync with Grafana Cloud and restored if edited in the UI.
+      - name: grafanaslos.monitoring.grafana-operator.io
+        version: v1alpha1
+        kind: GrafanaSLO
+        displayName: Grafana SLO
+        description: A Grafana Cloud SLO with a ratio indicator.
+  description: |
+    Grafana Cloud Operator manages **Grafana Cloud dashboards, alert rules and SLOs as code**.
+    Define them as Kubernetes resources next to your services, review them in pull requests,
+    and the operator keeps Grafana Cloud in sync.
+
+    This project is independent and not affiliated with or endorsed by Grafana Labs.
+    For self-hosted Grafana, see the official grafana-operator.
+
+    ### Features
+
+    * **Alert rules, dashboards and SLOs** as `GrafanaAlertRule`, `GrafanaDashboard` and `GrafanaSLO` resources.
+    * **Drift correction:** each resource is checked every 10 minutes; deleted resources are recreated and dashboards edited in the UI are restored.
+    * **Safe ownership:** the operator only changes or deletes Grafana resources it created, labelled with this cluster's `CLUSTER_ID`, so several clusters can share one Grafana org.
+    * **Clean deletes:** deleting a resource removes it from Grafana, even if the operator was down at the time.
+    * **Retries:** temporary Grafana errors are retried with backoff; permanent ones are shown in the resource's status.
+
+    ### Before you start
+
+    The operator needs a Grafana Cloud URL, a service account token with the **Editor** role,
+    and a `CLUSTER_ID` that names this cluster. Create them as a Secret named
+    `grafana-operator-secret` in the namespace the operator is installed in
+    (`operators` on most clusters, `openshift-operators` on OpenShift):
+
+    ```
+    kubectl create secret generic grafana-operator-secret \
+      --from-literal=GRAFANA_CLOUD_URL=https://<your-instance>.grafana.net \
+      --from-literal=GRAFANA_CLOUD_API_KEY=<your-token> \
+      --from-literal=CLUSTER_ID=<this-cluster> \
+      -n operators
+    ```
+
+    If you create or change the Secret after installing, restart the operator so it reads it:
+
+    ```
+    kubectl rollout restart deployment/grafana-cloud-operator -n operators
+    ```
+
+    Until the Secret is present, resources report
+    `GRAFANA_CLOUD_URL, GRAFANA_CLOUD_API_KEY and CLUSTER_ID must all be set` in their status
+    and nothing is sent to Grafana.
+
+    ### Security
+
+    Anyone who can create these resources, in any namespace, can create content in your Grafana
+    org with the operator's token. In a shared cluster, grant that only to people you would trust
+    with Grafana Editor access. The operator cannot read Secrets; it runs as non-root with a
+    read-only filesystem.
