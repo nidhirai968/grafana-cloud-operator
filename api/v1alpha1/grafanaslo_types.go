@@ -39,14 +39,23 @@ type GrafanaSLOStatus struct {
 	SLOID     string      `json:"sloID,omitempty"`
 	FolderUID string      `json:"folderUID,omitempty"`
 	LastSync  metav1.Time `json:"lastSync,omitempty"`
-	Synced    bool        `json:"synced"`
-	Message   string      `json:"message,omitempty"`
+	// Synced is always written, so kubectl shows false rather than nothing.
+	// +optional
+	Synced  bool   `json:"synced"`
+	Message string `json:"message,omitempty"`
 	// +optional
 	LastForceSyncAnnotation string `json:"lastForceSyncAnnotation,omitempty"`
+	// +optional
+	// SLOHash is the hash of the last payload synced to Grafana.
+	SLOHash string `json:"sloHash,omitempty"`
 }
 
 //+kubebuilder:object:root=true
 //+kubebuilder:subresource:status
+//+kubebuilder:printcolumn:name="Synced",type=boolean,JSONPath=`.status.synced`
+//+kubebuilder:printcolumn:name="Message",type=string,JSONPath=`.status.message`,priority=1
+//+kubebuilder:printcolumn:name="Last Sync",type=date,JSONPath=`.status.lastSync`
+//+kubebuilder:printcolumn:name="Age",type=date,JSONPath=`.metadata.creationTimestamp`
 
 type GrafanaSLO struct {
 	metav1.TypeMeta   `json:",inline" yaml:",inline"` //nolint:revive

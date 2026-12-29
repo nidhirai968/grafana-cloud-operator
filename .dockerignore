@@ -5,13 +5,16 @@
 # CI/CD
 .github/
 
-# Test files only (test/ package is needed by main.go for dry-run mode)
+# Tests and example data are not needed in the image
 *_test.go
+test/
 
 # Docs
 *.md
 LICENSE
-CONTRIBUTING.md
+
+# Config manifests
+config/
 
 # IDE
 .idea/

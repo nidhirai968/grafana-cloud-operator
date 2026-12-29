@@ -1,538 +1,287 @@
 package controller
 
 import (
-	"bytes"
 	"context"
-	"crypto/sha1"
 	"encoding/json"
 	"fmt"
-	"io"
-	"maps"
-	"net/http"
-	"os"
-	"strconv"
+	"net/url"
+	"slices"
 	"strings"
 	"time"
 
-	"github.com/go-logr/logr"
-	"k8s.io/apimachinery/pkg/api/errors"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/log"
-	"sigs.k8s.io/controller-runtime/pkg/predicate"
 
 	monitoringv1alpha1 "github.com/nidhirai968/grafana-cloud-operator/api/v1alpha1"
 	"github.com/nidhirai968/grafana-cloud-operator/internal/grafanautil"
 )
 
+const alertRulesPath = "/api/v1/provisioning/alert-rules"
+
+// GrafanaAlertRuleReconciler syncs GrafanaAlertRule CRs to Grafana alert rules.
 type GrafanaAlertRuleReconciler struct {
 	client.Client
 	Scheme *runtime.Scheme
 }
 
 func (r *GrafanaAlertRuleReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
-	logger := log.FromContext(ctx).WithName("alert-reconciler")
+	logger := log.FromContext(ctx)
 
 	var alert monitoringv1alpha1.GrafanaAlertRule
 	if err := r.Get(ctx, req.NamespacedName, &alert); err != nil {
-		if errors.IsNotFound(err) {
-			return handleAlertDelete(ctx, req)
-		}
-		logger.Error(err, "unable to fetch GrafanaAlertRule")
-		return ctrl.Result{}, err
+		return ctrl.Result{}, client.IgnoreNotFound(err)
+	}
+	uid := grafanautil.GenerateStableUID(alert.Namespace, alert.Name)
+
+	if !alert.DeletionTimestamp.IsZero() {
+		return finishDeletion(ctx, r.Client, &alert, alert.Spec.DryRun, func(cfg grafanautil.Config) error {
+			return deleteAlertRule(ctx, cfg, uid)
+		})
 	}
 
 	if alert.Spec.DryRun {
-		logger.Info("🧪 Dry run enabled, skipping creation", "GrafanaAlertRule", req.NamespacedName)
+		logger.Info("dry run enabled, not syncing to Grafana")
 		return ctrl.Result{}, nil
 	}
 
-	grafanaURL := os.Getenv("GRAFANA_CLOUD_URL")
-	apiKey := os.Getenv("GRAFANA_CLOUD_API_KEY")
-	clusterID := os.Getenv("CLUSTER_ID")
-	if grafanaURL == "" || apiKey == "" {
-		logger.Error(fmt.Errorf("missing config"), "GRAFANA_CLOUD_URL and/or GRAFANA_CLOUD_API_KEY not set")
-		return ctrl.Result{}, nil
-	}
-	if clusterID == "" {
-		logger.Error(fmt.Errorf("missing config"), "CLUSTER_ID not set, refusing to create/update alert")
-		return ctrl.Result{}, nil
+	fail := func(err error) (ctrl.Result, error) {
+		return finishWithError(ctx, r.Client, &alert, func(msg string) {
+			alert.Status.Synced = false
+			alert.Status.Message = msg
+			alert.Status.LastSync = metav1.Now()
+		}, err)
 	}
 
-	folderID, folderUID, err := grafanautil.ResolveOrCreateFolderUID(ctx, grafanaURL, apiKey, alert.Spec.Folder)
+	cfg, err := grafanautil.LoadConfig()
 	if err != nil {
-		logger.Error(err, "❌ Failed to resolve or create folder")
-		return ctrl.Result{}, nil
+		return fail(err)
 	}
-	if alert.Status.FolderUID != folderUID {
-		alert.Status.FolderUID = folderUID
-		if err := r.Status().Update(ctx, &alert); err != nil {
-			logger.Error(err, "⚠️ Failed to update FolderUID in status")
-			return ctrl.Result{}, nil
+	if err := ValidateAlertRule(&alert.Spec); err != nil {
+		return fail(err)
+	}
+	if err := ensureFinalizer(ctx, r.Client, &alert); err != nil {
+		return ctrl.Result{}, err
+	}
+
+	folderUID, err := grafanautil.ResolveOrCreateFolderUID(ctx, cfg, alert.Spec.Folder)
+	if err != nil {
+		return fail(err)
+	}
+	payload, intervalSeconds, err := BuildAlertRulePayload(&alert, folderUID, cfg.ClusterID)
+	if err != nil {
+		return fail(err)
+	}
+
+	// Look the rule up first: to check that it is ours before touching it,
+	// and to notice if it was deleted in Grafana so it can be recreated.
+	var existing map[string]any
+	exists := true
+	err = cfg.Do(ctx, "GET", alertRulesPath+"/"+uid, nil, &existing)
+	switch {
+	case grafanautil.IsNotFound(err):
+		exists = false
+	case err != nil:
+		return fail(fmt.Errorf("check existing alert rule: %w", err))
+	default:
+		labels, _ := existing["labels"].(map[string]any)
+		if o := grafanautil.OwnershipFromLabels(labels, cfg.ClusterID); o != grafanautil.Owned {
+			return fail(grafanautil.NotOwnedError("alert rule", uid, o))
 		}
-		logger.Info("📁 Folder UID updated in status", "folderID", folderID, "folderUID", folderUID)
 	}
 
-	uid := grafanautil.GenerateStableUID(req.Namespace, req.Name)
-	group := sanitizeGroupName(firstNonEmpty(alert.Spec.Group, alert.Name))
-
-	labels := map[string]string{"createdby": "operator"}
-	if clusterID != "" {
-		labels["cluster"] = clusterID
+	hash := computeHash(map[string]any{"rule": payload, "interval": intervalSeconds})
+	forceSync, forced := forceSyncRequested(&alert, alert.Status.LastForceSyncAnnotation)
+	if exists && alert.Status.Synced && alert.Status.AlertHash == hash && !forced {
+		logger.V(1).Info("alert rule unchanged")
+		return requeueAfterResync(), nil
 	}
-	maps.Copy(labels, alert.Spec.Labels)
-	annotations := alert.Spec.Annotations
 
-	// Parse interval for use in the rule group API call
-	var intervalSeconds int64 = 60 // default 60s
+	if exists {
+		err = cfg.Do(ctx, "PUT", alertRulesPath+"/"+uid, payload, nil)
+	} else {
+		err = cfg.Do(ctx, "POST", alertRulesPath, payload, nil)
+	}
+	if err != nil {
+		grafanautil.InvalidateFolder(cfg, alert.Spec.Folder)
+		return fail(fmt.Errorf("write alert rule: %w", err))
+	}
+
+	group, _ := payload["ruleGroup"].(string)
+	if err := setRuleGroupInterval(ctx, cfg, folderUID, group, intervalSeconds); err != nil {
+		return fail(fmt.Errorf("alert rule written, but setting the group interval failed: %w", err))
+	}
+
+	alert.Status.Synced = true
+	alert.Status.Message = "Synced to Grafana"
+	alert.Status.LastSync = metav1.Now()
+	alert.Status.FolderUID = folderUID
+	alert.Status.AlertHash = hash
+	if forced {
+		alert.Status.LastForceSyncAnnotation = forceSync
+	}
+	if err := r.Status().Update(ctx, &alert); err != nil {
+		return ctrl.Result{}, err
+	}
+
+	logger.Info("alert rule synced to Grafana", "uid", uid, "created", !exists)
+	return requeueAfterResync(), nil
+}
+
+// ValidateAlertRule checks a spec for mistakes that Grafana would reject.
+func ValidateAlertRule(spec *monitoringv1alpha1.GrafanaAlertRuleSpec) error {
+	if strings.TrimSpace(spec.Folder) == "" {
+		return grafanautil.Permanent(fmt.Errorf("spec.folder must not be empty"))
+	}
+	if spec.Interval != "" {
+		d, err := time.ParseDuration(spec.Interval)
+		if err != nil || d < time.Second {
+			return grafanautil.Permanent(fmt.Errorf("spec.interval %q must be a duration of at least 1s, e.g. 1m", spec.Interval))
+		}
+	}
+	if len(spec.Data) == 0 {
+		return grafanautil.Permanent(fmt.Errorf("spec.data must contain at least one query"))
+	}
+
+	refIDs := make([]string, 0, len(spec.Data))
+	for i, d := range spec.Data {
+		var q struct {
+			RefID string `json:"refId"`
+		}
+		if err := json.Unmarshal(d.Raw, &q); err != nil || q.RefID == "" {
+			return grafanautil.Permanent(fmt.Errorf("spec.data[%d] must be an object with a refId", i))
+		}
+		refIDs = append(refIDs, q.RefID)
+	}
+	if !slices.Contains(refIDs, spec.Condition) {
+		return grafanautil.Permanent(fmt.Errorf(
+			"spec.condition %q does not match any refId in spec.data (have %s)",
+			spec.Condition, strings.Join(refIDs, ", ")))
+	}
+	return nil
+}
+
+// BuildAlertRulePayload returns the body sent to Grafana's provisioning API
+// and the rule group's evaluation interval in seconds. It makes no network
+// calls, so dry-run uses it to show exactly what would be sent.
+func BuildAlertRulePayload(alert *monitoringv1alpha1.GrafanaAlertRule, folderUID, clusterID string) (map[string]any, int64, error) {
+	if err := ValidateAlertRule(&alert.Spec); err != nil {
+		return nil, 0, err
+	}
+
+	var intervalSeconds int64 = 60
 	if alert.Spec.Interval != "" {
-		intervalDuration, err := time.ParseDuration(alert.Spec.Interval)
-		if err != nil {
-			logger.Error(err, "❌ Invalid interval format, must be a Go duration string e.g. 1m, 30s", "interval", alert.Spec.Interval)
-			return ctrl.Result{}, nil
-		}
-		intervalSeconds = int64(intervalDuration.Seconds())
+		d, _ := time.ParseDuration(alert.Spec.Interval) // validated above
+		intervalSeconds = int64(d.Seconds())
 	}
 
-	// Individual rule payload — note: interval is a group-level field, NOT a rule-level field.
-	// The Grafana provisioning API uses "ruleGroup" (not "group") for the group name.
+	// interval is a group-level setting in Grafana, so it is not part of the
+	// rule; the provisioning API calls the group field "ruleGroup".
 	payload := map[string]any{
-		"uid":          uid,
+		"uid":          grafanautil.GenerateStableUID(alert.Namespace, alert.Name),
 		"title":        alert.Spec.Title,
-		"ruleGroup":    group,
+		"ruleGroup":    sanitizeGroupName(firstNonEmpty(alert.Spec.Group, alert.Name)),
 		"condition":    alert.Spec.Condition,
 		"folderUID":    folderUID,
 		"noDataState":  alert.Spec.NoDataState,
 		"execErrState": alert.Spec.ExecErrState,
 		"for":          alert.Spec.For,
-		"annotations":  annotations,
-		"labels":       labels,
+		"annotations":  alert.Spec.Annotations,
+		"labels":       grafanautil.WithOwnerLabels(alert.Spec.Labels, clusterID),
 		"data":         alert.Spec.Data,
-	}
-
-	if alert.Spec.Pause {
-		payload["isPaused"] = true
+		"isPaused":     alert.Spec.Pause,
 	}
 	if ns := alert.Spec.NotificationSettings; ns != nil && ns.Receiver != "" {
-		payload["notificationSettings"] = map[string]string{"receiver": ns.Receiver}
+		payload["notification_settings"] = map[string]string{"receiver": ns.Receiver}
 	}
-
-	hash := computeSHA1(payload)
-	forceSync := alert.Annotations["force-sync"]
-	forceSyncTriggered := forceSync != "" && forceSync != alert.Status.LastForceSyncAnnotation
-	if alert.Status.AlertHash == hash && !forceSyncTriggered {
-		logger.Info("🔁 No change in alert rule, skipping sync")
-		return ctrl.Result{}, nil
-	}
-	if forceSyncTriggered {
-		logger.Info("🔄 Force-sync annotation detected, re-syncing alert rule")
-	}
-
-	logger.Info("↗️ Sending alert rule to Grafana", "payload", payload)
-
-	body, _ := json.Marshal(payload)
-	baseURL := strings.TrimSuffix(grafanaURL, "/")
-
-	// First try to get the existing alert
-	getURL := fmt.Sprintf("%s/api/v1/provisioning/alert-rules/%s", baseURL, uid)
-	getReq, _ := http.NewRequest("GET", getURL, nil)
-	getReq.Header.Set("Authorization", "Bearer "+apiKey)
-
-	var httpReq *http.Request
-	getResp, err := http.DefaultClient.Do(getReq)
-	if err == nil {
-		defer getResp.Body.Close()
-		if getResp.StatusCode == 200 {
-			// Parse existing alert for ownership
-			var existing map[string]any
-			if err := json.NewDecoder(getResp.Body).Decode(&existing); err == nil {
-				if lbls, ok := existing["labels"].(map[string]any); ok {
-					if cb, ok := lbls["createdby"].(string); ok && cb == "operator" {
-						if cl, ok := lbls["cluster"].(string); ok && cl != clusterID {
-							logger.Info("⚠️ Skipping update: remote alert belongs to different cluster",
-								"remoteCluster", cl,
-								"thisCluster", clusterID)
-							return ctrl.Result{}, nil
-						}
-					}
-				}
-			}
-			// Alert exists and ownership is OK → PUT
-			reqURL := fmt.Sprintf("%s/api/v1/provisioning/alert-rules/%s", baseURL, uid)
-			httpReq, _ = http.NewRequest("PUT", reqURL, bytes.NewReader(body))
-		} else {
-			// Alert doesn't exist, use POST to create
-			reqURL := fmt.Sprintf("%s/api/v1/provisioning/alert-rules", baseURL)
-			httpReq, _ = http.NewRequest("POST", reqURL, bytes.NewReader(body))
-		}
-	} else {
-		// Error occurred, use POST to create
-		reqURL := fmt.Sprintf("%s/api/v1/provisioning/alert-rules", baseURL)
-		httpReq, _ = http.NewRequest("POST", reqURL, bytes.NewReader(body))
-	}
-
-	httpReq.Header.Set("Authorization", "Bearer "+apiKey)
-	httpReq.Header.Set("Content-Type", "application/json")
-
-	resp, err := http.DefaultClient.Do(httpReq)
-	if err != nil {
-		logger.Error(err, "❌ Grafana API call failed")
-		return ctrl.Result{}, nil
-	}
-	defer resp.Body.Close()
-
-	respBody, _ := io.ReadAll(resp.Body)
-	logger.Info("📥 Grafana response", "status", resp.Status, "body", string(respBody))
-
-	if resp.StatusCode >= 300 {
-		logger.Error(fmt.Errorf("Grafana API error"), "❌ Alert rejected", "payload", string(body))
-		return ctrl.Result{}, nil
-	}
-
-	// Set the rule group interval — interval is a group-level field in Grafana.
-	// After the rule is created/updated, we patch the group's intervalSeconds.
-	if err := setRuleGroupInterval(ctx, grafanaURL, apiKey, folderUID, group, intervalSeconds, logger); err != nil {
-		logger.Error(err, "⚠️ Alert created but failed to set rule group interval")
-		// Don't fail the whole reconcile — the alert was created successfully.
-	}
-
-	alert.Status.AlertHash = hash
-	if forceSyncTriggered {
-		alert.Status.LastForceSyncAnnotation = forceSync
-	}
-	if err := r.Status().Update(ctx, &alert); err != nil {
-		logger.Error(err, "⚠️ Failed to update alert status")
-		return ctrl.Result{}, nil
-	}
-
-	logger.Info("✅ Alert rule synced", "GrafanaAlertRule", req.NamespacedName)
-	return ctrl.Result{}, nil
+	return payload, intervalSeconds, nil
 }
 
-func handleAlertDelete(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
-	logger := log.FromContext(ctx).WithName("alert-deleter")
+// deleteAlertRule deletes the rule from Grafana if this cluster owns it.
+func deleteAlertRule(ctx context.Context, cfg grafanautil.Config, uid string) error {
+	logger := log.FromContext(ctx)
 
-	if os.Getenv("TEST_LOCAL_ALERT_FILE") != "" {
-		logger.Info("🧪 Dry run enabled, skipping delete")
-		return ctrl.Result{}, nil
-	}
-
-	uid := grafanautil.GenerateStableUID(req.Namespace, req.Name)
-	grafanaURL := os.Getenv("GRAFANA_CLOUD_URL")
-	apiKey := os.Getenv("GRAFANA_CLOUD_API_KEY")
-	clusterID := os.Getenv("CLUSTER_ID")
-	if grafanaURL == "" || apiKey == "" {
-		logger.Error(fmt.Errorf("missing config"), "GRAFANA_CLOUD_URL and/or GRAFANA_CLOUD_API_KEY not set")
-		return ctrl.Result{}, nil
-	}
-	if clusterID == "" {
-		logger.Error(fmt.Errorf("missing config"), "CLUSTER_ID not set, refusing to delete alert")
-		return ctrl.Result{}, nil
-	}
-
-	// Get alert details to check ownership
-	getURL := fmt.Sprintf("%s/api/v1/provisioning/alert-rules/%s", strings.TrimSuffix(grafanaURL, "/"), uid)
-	getReq, _ := http.NewRequest("GET", getURL, nil)
-	getReq.Header.Set("Authorization", "Bearer "+apiKey)
-
-	getResp, err := http.DefaultClient.Do(getReq)
-	if err != nil || getResp.StatusCode != 200 {
-		logger.Info("⚠️ Alert not found or failed to fetch, skipping delete", "uid", uid)
-		return ctrl.Result{}, nil
-	}
-	defer getResp.Body.Close()
-
-	var existingAlert map[string]any
-	body, _ := io.ReadAll(getResp.Body)
-	if err := json.Unmarshal(body, &existingAlert); err != nil {
-		logger.Error(err, "❌ Failed to parse alert response")
-		return ctrl.Result{}, nil
-	}
-
-	labels, ok := existingAlert["labels"].(map[string]any)
-	if !ok {
-		logger.Info("⚠️ Skipping delete: alert has no labels", "uid", uid)
-		return ctrl.Result{}, nil
-	}
-
-	// Check if alert was created by operator
-	isOperatorCreated := labels["createdby"] == "operator"
-	if !isOperatorCreated {
-		logger.Info("⚠️ Skipping delete: not created by operator", "uid", uid)
-		return ctrl.Result{}, nil
-	}
-
-	// Check if alert belongs to this cluster
-	if clusterLabel, exists := labels["cluster"]; !exists || clusterLabel != clusterID {
-		logger.Info("⚠️ Skipping delete: alert belongs to different cluster or has no cluster label",
-			"uid", uid,
-			"cluster", clusterLabel)
-		return ctrl.Result{}, nil
-	}
-
-	// Delete the alert
-	deleteURL := fmt.Sprintf("%s/api/v1/provisioning/alert-rules/%s", strings.TrimSuffix(grafanaURL, "/"), uid)
-	delReq, _ := http.NewRequest("DELETE", deleteURL, nil)
-	delReq.Header.Set("Authorization", "Bearer "+apiKey)
-
-	resp, err := http.DefaultClient.Do(delReq)
-	if err != nil {
-		logger.Error(err, "❌ Failed to delete alert")
-		return ctrl.Result{}, nil
-	}
-	defer resp.Body.Close()
-
-	if resp.StatusCode == 404 {
-		logger.Info("⚠️ Alert not found or already deleted", "uid", uid)
-		return ctrl.Result{}, nil
-	}
-
-	logger.Info("🗑️ Alert deleted from Grafana Cloud", "uid", uid)
-	return ctrl.Result{}, nil
-}
-
-func (r *GrafanaAlertRuleReconciler) periodicOrphanedAlertCleanup(ctx context.Context, interval time.Duration) {
-	logger := log.FromContext(ctx).WithName("periodic-orphaned-cleanup")
-	for {
-		r.cleanupOrphanedAlerts(ctx, logger)
-		time.Sleep(interval)
-	}
-}
-
-func (r *GrafanaAlertRuleReconciler) cleanupOrphanedAlerts(ctx context.Context, logger logr.Logger) {
-	grafanaURL := os.Getenv("GRAFANA_CLOUD_URL")
-	apiKey := os.Getenv("GRAFANA_CLOUD_API_KEY")
-	clusterID := os.Getenv("CLUSTER_ID")
-	if grafanaURL == "" || apiKey == "" {
-		logger.Error(fmt.Errorf("missing config"), "GRAFANA_CLOUD_URL and/or GRAFANA_CLOUD_API_KEY not set")
-		return
-	}
-	if clusterID == "" {
-		logger.Error(fmt.Errorf("missing config"), "CLUSTER_ID not set, refusing alerts cleanup")
-		return
-	}
-
-	// 1. List all alerts in Grafana Cloud
-	listURL := fmt.Sprintf("%s/api/v1/provisioning/alert-rules", strings.TrimSuffix(grafanaURL, "/"))
-	httpReq, _ := http.NewRequest("GET", listURL, nil)
-	httpReq.Header.Set("Authorization", "Bearer "+apiKey)
-
-	resp, err := http.DefaultClient.Do(httpReq)
-	if err != nil {
-		logger.Error(err, "Failed to list alerts from Grafana Cloud")
-		return
-	}
-	defer resp.Body.Close()
-
-	if resp.StatusCode != 200 {
-		logger.Error(fmt.Errorf("unexpected status code: %d", resp.StatusCode), "Failed to list alerts from Grafana Cloud")
-		return
-	}
-
-	body, _ := io.ReadAll(resp.Body)
-	var alertList []map[string]any
-	if err := json.Unmarshal(body, &alertList); err != nil {
-		logger.Error(err, "Failed to parse alert list from Grafana Cloud")
-		return
-	}
-
-	// 2. Build a set of UIDs for operator-created alerts in Grafana Cloud (same cluster only)
-	operatorAlertUIDs := make(map[string]struct{})
-	for _, alert := range alertList {
-		labels, ok := alert["labels"].(map[string]any)
-		if !ok {
-			continue
-		}
-
-		// Check if alert was created by operator
-		isOperatorCreated := false
-		if createdBy, ok := labels["createdby"].(string); ok && createdBy == "operator" {
-			isOperatorCreated = true
-		}
-		if !isOperatorCreated {
-			continue
-		}
-
-		// Check if alert belongs to this cluster
-		if clusterLabel, ok := labels["cluster"].(string); !ok || clusterLabel != clusterID {
-			logger.Info("⚠️ Skipping cleanup: alert belongs to different cluster or has no cluster label",
-				"alert", alert["title"],
-				"cluster", clusterLabel)
-			continue
-		}
-
-		if uid, ok := alert["uid"].(string); ok {
-			operatorAlertUIDs[uid] = struct{}{}
-		}
-	}
-
-	if len(operatorAlertUIDs) == 0 {
-		logger.Info("No operator-created alerts found in Grafana Cloud")
-		return
-	}
-
-	// 3. List all GrafanaAlertRule resources in the cluster
-	var alertRules monitoringv1alpha1.GrafanaAlertRuleList
-	if err := r.List(ctx, &alertRules); err != nil {
-		logger.Error(err, "Failed to list GrafanaAlertRule resources in cluster")
-		return
-	}
-
-	// 4. Build a set of UIDs for existing GrafanaAlertRule resources
-	clusterUIDs := make(map[string]struct{})
-	for _, ar := range alertRules.Items {
-		uid := grafanautil.GenerateStableUID(ar.Namespace, ar.Name)
-		clusterUIDs[uid] = struct{}{}
-	}
-
-	// 5. For each operator-created alert in Grafana Cloud, delete if not present in cluster
-	for uid := range operatorAlertUIDs {
-		if _, exists := clusterUIDs[uid]; exists {
-			continue
-		}
-
-		// Get alert details one more time before deletion to verify ownership
-		getURL := fmt.Sprintf("%s/api/v1/provisioning/alert-rules/%s", strings.TrimSuffix(grafanaURL, "/"), uid)
-		getReq, _ := http.NewRequest("GET", getURL, nil)
-		getReq.Header.Set("Authorization", "Bearer "+apiKey)
-
-		getResp, err := http.DefaultClient.Do(getReq)
-		if err != nil || getResp.StatusCode != 200 {
-			logger.Info("⚠️ Alert not found or failed to fetch, skipping delete", "uid", uid)
-			continue
-		}
-
-		var alertDetails map[string]any
-		body, _ := io.ReadAll(getResp.Body)
-		if err := json.Unmarshal(body, &alertDetails); err != nil {
-			logger.Error(err, "Failed to parse alert details", "uid", uid)
-			continue
-		}
-		getResp.Body.Close()
-
-		labels, ok := alertDetails["labels"].(map[string]any)
-		if !ok {
-			logger.Info("⚠️ Skipping delete: alert has no labels", "uid", uid)
-			continue
-		}
-
-		// Double check ownership before deletion
-		isOperatorCreated := labels["createdby"] == "operator"
-		if !isOperatorCreated {
-			logger.Info("⚠️ Skipping delete: not created by operator", "uid", uid)
-			continue
-		}
-
-		if clusterLabel, exists := labels["cluster"]; !exists || clusterLabel != clusterID {
-			logger.Info("⚠️ Skipping delete: alert belongs to different cluster or has no cluster label",
-				"uid", uid,
-				"cluster", clusterLabel)
-			continue
-		}
-
-		// Delete orphaned alert
-		deleteURL := fmt.Sprintf("%s/api/v1/provisioning/alert-rules/%s", strings.TrimSuffix(grafanaURL, "/"), uid)
-		delReq, _ := http.NewRequest("DELETE", deleteURL, nil)
-		delReq.Header.Set("Authorization", "Bearer "+apiKey)
-		delResp, err := http.DefaultClient.Do(delReq)
-		if err != nil {
-			logger.Error(err, "Failed to delete orphaned alert from Grafana Cloud", "uid", uid)
-			continue
-		}
-		delResp.Body.Close()
-		logger.Info("Deleted orphaned alert from Grafana Cloud", "uid", uid)
-	}
-}
-
-// setRuleGroupInterval updates the intervalSeconds of the named rule group under folderUID.
-// Grafana's provisioning API: PUT /api/v1/provisioning/folder/{folderUID}/rule-groups/{group}
-// requires the full group body including existing rules, so we GET first then PATCH the interval.
-func setRuleGroupInterval(ctx context.Context, grafanaURL, apiKey, folderUID, group string, intervalSeconds int64, logger logr.Logger) error {
-	baseURL := strings.TrimSuffix(grafanaURL, "/")
-	groupURL := fmt.Sprintf("%s/api/v1/provisioning/folder/%s/rule-groups/%s", baseURL, folderUID, group)
-
-	// GET the current group
-	getReq, _ := http.NewRequestWithContext(ctx, "GET", groupURL, nil)
-	getReq.Header.Set("Authorization", "Bearer "+apiKey)
-	getResp, err := http.DefaultClient.Do(getReq)
-	if err != nil {
-		return fmt.Errorf("GET rule group failed: %w", err)
-	}
-	defer getResp.Body.Close()
-
-	if getResp.StatusCode == 404 {
-		// Group not created yet (rule POST may not have committed) — will be retried next reconcile
-		logger.Info("⚠️ Rule group not found yet, interval will be set on next reconcile", "group", group)
+	var existing map[string]any
+	err := cfg.Do(ctx, "GET", alertRulesPath+"/"+uid, nil, &existing)
+	if grafanautil.IsNotFound(err) {
 		return nil
 	}
-	if getResp.StatusCode != 200 {
-		body, _ := io.ReadAll(getResp.Body)
-		return fmt.Errorf("GET rule group returned %d: %s", getResp.StatusCode, string(body))
-	}
-
-	var groupBody map[string]any
-	if err := json.NewDecoder(getResp.Body).Decode(&groupBody); err != nil {
-		return fmt.Errorf("failed to decode rule group: %w", err)
-	}
-
-	// Only update if interval is different
-	if existing, ok := groupBody["intervalSeconds"].(float64); ok && int64(existing) == intervalSeconds {
-		return nil // already correct
-	}
-
-	groupBody["intervalSeconds"] = intervalSeconds
-
-	putBody, _ := json.Marshal(groupBody)
-	putReq, _ := http.NewRequestWithContext(ctx, "PUT", groupURL, bytes.NewReader(putBody))
-	putReq.Header.Set("Authorization", "Bearer "+apiKey)
-	putReq.Header.Set("Content-Type", "application/json")
-	putResp, err := http.DefaultClient.Do(putReq)
 	if err != nil {
-		return fmt.Errorf("PUT rule group failed: %w", err)
+		return fmt.Errorf("check alert rule before delete: %w", err)
 	}
-	defer putResp.Body.Close()
-
-	if putResp.StatusCode >= 300 {
-		body, _ := io.ReadAll(putResp.Body)
-		return fmt.Errorf("PUT rule group returned %d: %s", putResp.StatusCode, string(body))
+	labels, _ := existing["labels"].(map[string]any)
+	if o := grafanautil.OwnershipFromLabels(labels, cfg.ClusterID); o != grafanautil.Owned {
+		logger.Info("not deleting alert rule from Grafana", "uid", uid, "reason", o.String())
+		return nil
 	}
 
-	logger.Info("⏱️ Rule group interval updated", "group", group, "intervalSeconds", intervalSeconds)
+	if err := cfg.Do(ctx, "DELETE", alertRulesPath+"/"+uid, nil, nil); err != nil && !grafanautil.IsNotFound(err) {
+		return fmt.Errorf("delete alert rule: %w", err)
+	}
+	logger.Info("alert rule deleted from Grafana", "uid", uid)
 	return nil
+}
+
+// cleanupOrphanedAlerts deletes alert rules this cluster created whose CR no
+// longer exists, for example because it was deleted while the operator was down.
+func (r *GrafanaAlertRuleReconciler) cleanupOrphanedAlerts(ctx context.Context, cfg grafanautil.Config) {
+	logger := log.FromContext(ctx)
+
+	var rules []map[string]any
+	if err := cfg.Do(ctx, "GET", alertRulesPath, nil, &rules); err != nil {
+		logger.Error(err, "failed to list alert rules in Grafana")
+		return
+	}
+
+	var crs monitoringv1alpha1.GrafanaAlertRuleList
+	if err := r.List(ctx, &crs); err != nil {
+		logger.Error(err, "failed to list GrafanaAlertRule resources")
+		return
+	}
+	wanted := make(map[string]bool, len(crs.Items))
+	for _, cr := range crs.Items {
+		wanted[grafanautil.GenerateStableUID(cr.Namespace, cr.Name)] = true
+	}
+
+	for _, rule := range rules {
+		uid, _ := rule["uid"].(string)
+		labels, _ := rule["labels"].(map[string]any)
+		if uid == "" || wanted[uid] || grafanautil.OwnershipFromLabels(labels, cfg.ClusterID) != grafanautil.Owned {
+			continue
+		}
+		logger.Info("deleting orphaned alert rule", "uid", uid, "title", rule["title"])
+		if err := deleteAlertRule(ctx, cfg, uid); err != nil {
+			logger.Error(err, "failed to delete orphaned alert rule", "uid", uid)
+		}
+	}
+}
+
+// setRuleGroupInterval sets the evaluation interval of a rule group. The
+// group API needs the whole group, so it reads the group and writes it back.
+func setRuleGroupInterval(ctx context.Context, cfg grafanautil.Config, folderUID, group string, intervalSeconds int64) error {
+	path := fmt.Sprintf("/api/v1/provisioning/folder/%s/rule-groups/%s", url.PathEscape(folderUID), url.PathEscape(group))
+
+	var body map[string]any
+	if err := cfg.Do(ctx, "GET", path, nil, &body); err != nil {
+		return err
+	}
+	if current, ok := body["interval"].(float64); ok && int64(current) == intervalSeconds {
+		return nil
+	}
+	body["interval"] = intervalSeconds
+	return cfg.Do(ctx, "PUT", path, body, nil)
 }
 
 func (r *GrafanaAlertRuleReconciler) SetupWithManager(mgr ctrl.Manager) error {
-	err := ctrl.NewControllerManagedBy(mgr).
+	if err := ctrl.NewControllerManagedBy(mgr).
 		For(&monitoringv1alpha1.GrafanaAlertRule{}).
-		WithEventFilter(predicate.Or(
-			predicate.GenerationChangedPredicate{},
-			predicate.AnnotationChangedPredicate{},
-		)).
-		Complete(r)
-	if err != nil {
+		WithEventFilter(eventFilter()).
+		Complete(r); err != nil {
 		return err
 	}
-
-	// Start periodic orphaned alert cleanup
-	intervalStr := os.Getenv("GRAFANA_OPERATOR_RECONCILE_INTERVAL")
-	interval := time.Hour // default 1h
-	if intervalStr != "" {
-		if d, err := time.ParseDuration(intervalStr); err == nil {
-			interval = d
-		} else if mins, err := strconv.Atoi(intervalStr); err == nil {
-			interval = time.Duration(mins) * time.Minute
-		}
-	}
-	go r.periodicOrphanedAlertCleanup(context.Background(), interval)
-
-	return nil
-}
-
-func computeSHA1(data any) string {
-	b, _ := json.Marshal(data)
-	h := sha1.Sum(b)
-	return fmt.Sprintf("%x", h[:])
+	return addPeriodicCleanup(mgr, "alert-orphan-cleanup", r.cleanupOrphanedAlerts)
 }
 
 func firstNonEmpty(values ...string) string {
@@ -546,11 +295,7 @@ func firstNonEmpty(values ...string) string {
 
 func sanitizeGroupName(name string) string {
 	name = strings.ToLower(strings.TrimSpace(name))
-	name = strings.ReplaceAll(name, " ", "-")
-	name = strings.ReplaceAll(name, "/", "-")
-	name = strings.ReplaceAll(name, "\\", "-")
-	name = strings.ReplaceAll(name, "_", "-")
-	name = strings.ReplaceAll(name, ".", "-")
+	name = strings.NewReplacer(" ", "-", "/", "-", "\\", "-", "_", "-", ".", "-").Replace(name)
 	if len(name) > 100 {
 		name = name[:100]
 	}

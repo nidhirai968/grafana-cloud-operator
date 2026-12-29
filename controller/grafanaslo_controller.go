@@ -1,574 +1,321 @@
 package controller
 
 import (
-	"bytes"
 	"context"
-	"crypto/sha256"
-	"encoding/hex"
-	"encoding/json"
 	"fmt"
-	"io"
-	"net/http"
-	"os"
+	"net/url"
 	"regexp"
+	"slices"
 	"strings"
-	"time"
 
-	monitoringv1alpha1 "github.com/nidhirai968/grafana-cloud-operator/api/v1alpha1"
-
-	"github.com/go-logr/logr"
-	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/log"
-	"sigs.k8s.io/controller-runtime/pkg/predicate"
+
+	monitoringv1alpha1 "github.com/nidhirai968/grafana-cloud-operator/api/v1alpha1"
+	"github.com/nidhirai968/grafana-cloud-operator/internal/grafanautil"
 )
 
+const sloPath = "/api/plugins/grafana-slo-app/resources/v1/slo"
+
+// GrafanaSLOReconciler syncs GrafanaSLO CRs to the Grafana Cloud SLO plugin.
 type GrafanaSLOReconciler struct {
 	client.Client
 	Scheme *runtime.Scheme
 }
 
+// remoteSLO is the part of an SLO from the SLO API the operator uses.
+type remoteSLO struct {
+	UUID   string `json:"uuid"`
+	Name   string `json:"name"`
+	Labels []struct {
+		Key   string `json:"key"`
+		Value string `json:"value"`
+	} `json:"labels"`
+}
+
+func (s remoteSLO) ownership(clusterID string) grafanautil.Ownership {
+	labels := make(map[string]any, len(s.Labels))
+	for _, l := range s.Labels {
+		labels[l.Key] = l.Value
+	}
+	return grafanautil.OwnershipFromLabels(labels, clusterID)
+}
+
 func (r *GrafanaSLOReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
-	logger := log.FromContext(ctx).WithName("slo-reconciler")
+	logger := log.FromContext(ctx)
 
 	var slo monitoringv1alpha1.GrafanaSLO
 	if err := r.Get(ctx, req.NamespacedName, &slo); err != nil {
-		if apierrors.IsNotFound(err) {
-			// SLO CR was deleted, check if we need to delete from Grafana
-			grafanaURL := os.Getenv("GRAFANA_CLOUD_URL")
-			apiKey := os.Getenv("GRAFANA_CLOUD_API_KEY")
-			clusterID := os.Getenv("CLUSTER_ID")
-			if grafanaURL == "" || apiKey == "" {
-				logger.Error(fmt.Errorf("missing config"), "GRAFANA_CLOUD_URL and/or GRAFANA_CLOUD_API_KEY not set")
-				return ctrl.Result{}, nil
-			}
-			if clusterID == "" {
-				logger.Error(fmt.Errorf("missing config"), "CLUSTER_ID not set, refusing to delete SLO")
-				return ctrl.Result{}, nil
-			}
+		return ctrl.Result{}, client.IgnoreNotFound(err)
+	}
+	uid := grafanautil.GenerateSLOUID(slo.Namespace, slo.Name)
 
-			// Generate the same UID that would have been used for this SLO
-			hash := sha256.Sum256([]byte(req.NamespacedName.String()))
-			uid := hex.EncodeToString(hash[:12])[:20]
-
-			// Check if SLO exists in Grafana and belongs to this cluster
-			exists, err := checkSLOExists(grafanaURL, apiKey, uid)
-			if err != nil {
-				logger.Error(err, "failed to check if SLO exists during deletion")
-				return ctrl.Result{}, err
-			}
-
-			if exists {
-				// Get SLO details to check cluster ownership
-				getURL := fmt.Sprintf("%s/api/plugins/grafana-slo-app/resources/v1/slo/%s",
-					strings.TrimSuffix(grafanaURL, "/"), uid)
-				getReq, _ := http.NewRequest("GET", getURL, nil)
-				getReq.Header.Set("Authorization", "Bearer "+apiKey)
-
-				getResp, err := http.DefaultClient.Do(getReq)
-				if err != nil || getResp.StatusCode != 200 {
-					logger.Info("⚠️ SLO not found or failed to fetch, skipping delete", "uid", uid)
-					return ctrl.Result{}, nil
-				}
-				defer getResp.Body.Close()
-
-				// Parse SLO to check labels
-				body, _ := io.ReadAll(getResp.Body)
-				var sloObj map[string]any
-				if err := json.Unmarshal(body, &sloObj); err != nil {
-					logger.Error(err, "❌ Failed to parse Grafana SLO response")
-					return ctrl.Result{}, nil
-				}
-
-				// Check if SLO was created by operator and belongs to this cluster
-				labels, ok := sloObj["labels"].([]any)
-				if !ok {
-					logger.Info("⚠️ Skipping delete: SLO has no labels")
-					return ctrl.Result{}, nil
-				}
-
-				isOperatorCreated := false
-				isSameCluster := false
-				for _, label := range labels {
-					labelMap, ok := label.(map[string]any)
-					if !ok {
-						continue
-					}
-					if key, ok := labelMap["key"].(string); ok && key == "createdby" {
-						if value, ok := labelMap["value"].(string); ok && value == "operator" {
-							isOperatorCreated = true
-						}
-					}
-					if key, ok := labelMap["key"].(string); ok && key == "cluster" {
-						if value, ok := labelMap["value"].(string); ok && value == clusterID {
-							isSameCluster = true
-						}
-					}
-				}
-
-				if !isOperatorCreated {
-					logger.Info("⚠️ Skipping delete: not created by operator")
-					return ctrl.Result{}, nil
-				}
-
-				// Check if SLO belongs to this cluster
-				if clusterID == "" {
-					logger.Error(fmt.Errorf("missing config"), "❌ CLUSTER_ID not set, refusing to delete SLO")
-					return ctrl.Result{}, nil
-				}
-				if !isSameCluster {
-					logger.Info("⚠️ Skipping delete: SLO belongs to different cluster",
-						"cluster", clusterID)
-					return ctrl.Result{}, nil
-				}
-
-				// Delete the SLO from Grafana
-				deleteURL := fmt.Sprintf("%s/api/plugins/grafana-slo-app/resources/v1/slo/%s",
-					strings.TrimSuffix(grafanaURL, "/"), uid)
-				req, _ := http.NewRequest("DELETE", deleteURL, nil)
-				req.Header.Set("Authorization", "Bearer "+apiKey)
-
-				resp, err := http.DefaultClient.Do(req)
-				if err != nil {
-					logger.Error(err, "failed to delete SLO from Grafana")
-					return ctrl.Result{}, err
-				}
-				defer resp.Body.Close()
-
-				if resp.StatusCode >= 300 {
-					body, _ := io.ReadAll(resp.Body)
-					logger.Error(fmt.Errorf("DELETE failed: %s", string(body)), "failed to delete SLO from Grafana")
-					return ctrl.Result{}, fmt.Errorf("DELETE failed: %s", string(body))
-				}
-
-				logger.Info("🗑️ Deleted SLO from Grafana", "uid", uid)
-			}
-
-			return ctrl.Result{}, nil
-		}
-		logger.Error(err, "unable to fetch GrafanaSLO")
-		return ctrl.Result{}, err
+	if !slo.DeletionTimestamp.IsZero() {
+		return finishDeletion(ctx, r.Client, &slo, slo.Spec.DryRun, func(cfg grafanautil.Config) error {
+			return deleteSLO(ctx, cfg, uid)
+		})
 	}
 
 	if slo.Spec.DryRun {
-		logger.Info("🧪 Dry run enabled, skipping SLO creation", "slo", slo.Name)
+		logger.Info("dry run enabled, not syncing to Grafana")
 		return ctrl.Result{}, nil
 	}
 
-	grafanaURL := os.Getenv("GRAFANA_CLOUD_URL")
-	apiKey := os.Getenv("GRAFANA_CLOUD_API_KEY")
-	clusterID := os.Getenv("CLUSTER_ID")
-	if grafanaURL == "" || apiKey == "" {
-		logger.Error(fmt.Errorf("missing config"), "GRAFANA_CLOUD_URL and/or GRAFANA_CLOUD_API_KEY not set")
-		return ctrl.Result{}, nil
-	}
-	if clusterID == "" {
-		logger.Error(fmt.Errorf("missing config"), "CLUSTER_ID not set, refusing to create/update SLO")
-		return ctrl.Result{}, nil
+	fail := func(err error) (ctrl.Result, error) {
+		return finishWithError(ctx, r.Client, &slo, func(msg string) {
+			slo.Status.Synced = false
+			slo.Status.Message = msg
+			slo.Status.LastSync = metav1.Now()
+		}, err)
 	}
 
-	// Generate a shorter UID (max 21 chars) using only alphanumeric characters
-	hash := sha256.Sum256([]byte(req.NamespacedName.String()))
-	// Take first 12 bytes and convert to hex (will give us 24 chars)
-	uid := hex.EncodeToString(hash[:12])
-	// Truncate to 20 chars to meet the length requirement
-	uid = uid[:20]
-	logger.Info("🔑 Generated UID", "uid", uid)
-
-	// Convert labels to the format expected by the API
-	labels := make([]map[string]string, 0)
-	// Add operator label first
-	labels = append(labels, map[string]string{"key": "createdby", "value": "operator"})
-	// Add cluster label if CLUSTER_ID is set
-	if clusterID != "" {
-		labels = append(labels, map[string]string{"key": "cluster", "value": clusterID})
-	}
-	// Add user-defined labels
-	for k, v := range slo.Spec.Labels {
-		labels = append(labels, map[string]string{"key": k, "value": v})
-	}
-
-	// Convert target from percentage to decimal (e.g., 99.9 -> 0.999)
-	target := slo.Spec.Target / 100.0
-
-	// Create the SLO payload according to the API schema
-	sloPayload := map[string]any{
-		"uuid":        uid,
-		"name":        slo.Spec.Title,
-		"description": slo.Spec.Description,
-		"labels":      labels,
-		"objectives": []map[string]any{
-			{
-				"value":  target,
-				"window": slo.Spec.TimeWindow,
-			},
-		},
-		"query": map[string]any{
-			"type": slo.Spec.Indicator.Type,
-			"ratio": map[string]any{
-				"successMetric": map[string]any{
-					"prometheusMetric": cleanPrometheusQuery(slo.Spec.Indicator.Params["good"]),
-					"type":             "query",
-				},
-				"totalMetric": map[string]any{
-					"prometheusMetric": cleanPrometheusQuery(slo.Spec.Indicator.Params["total"]),
-					"type":             "query",
-				},
-			},
-		},
-		"destinationDatasource": map[string]any{
-			"type": "prometheus",
-			"uid":  slo.Spec.Indicator.Source,
-		},
-	}
-
-	// Add alert configuration if enabled
-	if slo.Spec.Alert != nil && !slo.Spec.DisableAlert {
-		alerting := map[string]any{
-			"annotations": []map[string]string{},
-			"labels":      []map[string]string{},
-		}
-		if len(slo.Spec.Alert.BurnRateRules) > 0 {
-			alerting["fastBurn"] = map[string]any{
-				"annotations": []map[string]string{},
-				"labels":      []map[string]string{},
-			}
-			alerting["slowBurn"] = map[string]any{
-				"annotations": []map[string]string{},
-				"labels":      []map[string]string{},
-			}
-		}
-		sloPayload["alerting"] = alerting
-	}
-
-	payloadBytes, err := json.Marshal(sloPayload)
+	cfg, err := grafanautil.LoadConfig()
 	if err != nil {
-		logger.Error(err, "failed to marshal SLO payload")
+		return fail(err)
+	}
+	payload, err := BuildSLOPayload(&slo, cfg.ClusterID)
+	if err != nil {
+		return fail(err)
+	}
+	if err := ensureFinalizer(ctx, r.Client, &slo); err != nil {
 		return ctrl.Result{}, err
 	}
 
-	payloadHash := sha256.Sum256(payloadBytes)
-	payloadHashStr := hex.EncodeToString(payloadHash[:])
-	const hashKey = "grafana-operator.io/hash"
-
-	const forceSyncKey = "force-sync"
-	forceSync := slo.Annotations[forceSyncKey]
-	forceSyncTriggered := forceSync != "" && forceSync != slo.Status.LastForceSyncAnnotation
-	if slo.Annotations != nil && slo.Annotations[hashKey] == payloadHashStr && slo.Status.Synced && !forceSyncTriggered {
-		logger.Info("♻️ No change in spec or hash, skipping reconcile")
-		return ctrl.Result{}, nil
+	var remote remoteSLO
+	exists := true
+	err = cfg.Do(ctx, "GET", sloPath+"/"+url.PathEscape(uid), nil, &remote)
+	switch {
+	case grafanautil.IsNotFound(err):
+		exists = false
+	case err != nil:
+		return fail(fmt.Errorf("check existing SLO: %w", err))
+	default:
+		if o := remote.ownership(cfg.ClusterID); o != grafanautil.Owned {
+			return fail(grafanautil.NotOwnedError("SLO", uid, o))
+		}
 	}
-	if forceSyncTriggered {
-		logger.Info("🔄 Force-sync annotation detected, re-syncing SLO")
-	}
 
-	exists, err := checkSLOExists(grafanaURL, apiKey, uid)
-	if err != nil {
-		logger.Error(err, "failed to check if SLO exists")
-		return ctrl.Result{}, err
+	hash := computeHash(payload)
+	forceSync, forced := forceSyncRequested(&slo, slo.Status.LastForceSyncAnnotation)
+	if exists && slo.Status.Synced && slo.Status.SLOHash == hash && !forced {
+		logger.V(1).Info("SLO unchanged")
+		return requeueAfterResync(), nil
 	}
 
 	if exists {
-		// Ownership check
-		getURL := fmt.Sprintf("%s/api/plugins/grafana-slo-app/resources/v1/slo/%s", strings.TrimSuffix(grafanaURL, "/"), uid)
-		req, _ := http.NewRequest("GET", getURL, nil)
-		req.Header.Set("Authorization", "Bearer "+apiKey)
-		resp, err := http.DefaultClient.Do(req)
-		if err == nil && resp.StatusCode == 200 {
-			defer resp.Body.Close()
-			var obj map[string]any
-			if json.NewDecoder(resp.Body).Decode(&obj) == nil {
-				if arr, ok := obj["labels"].([]any); ok {
-					op := false
-					same := false
-					for _, it := range arr {
-						m, _ := it.(map[string]any)
-						if k, _ := m["key"].(string); k == "createdby" && m["value"] == "operator" {
-							op = true
-						}
-						if k, _ := m["key"].(string); k == "cluster" && m["value"] == clusterID {
-							same = true
-						}
-					}
-					if op && !same {
-						logger.Info("⚠️ Skipping SLO update: belongs to different cluster", "uid", uid)
-						return ctrl.Result{}, nil
-					}
-				}
-			}
-		}
-		if err := updateSLOInGrafana(grafanaURL, apiKey, uid, payloadBytes); err != nil {
-			logger.Error(err, "Failed to update SLO in Grafana", "uid", uid)
-			return ctrl.Result{}, err
-		}
-		logger.Info("✏️ Updated SLO in Grafana", "uid", uid)
+		err = cfg.Do(ctx, "PUT", sloPath+"/"+url.PathEscape(uid), payload, nil)
 	} else {
-		err = createSLOInGrafana(grafanaURL, apiKey, payloadBytes)
-		logger.Info("🆕 Created new SLO in Grafana", "uid", uid)
+		err = cfg.Do(ctx, "POST", sloPath, payload, nil)
 	}
 	if err != nil {
-		logger.Error(err, "failed to sync SLO")
-		// Update status to reflect the error
-		slo.Status.Synced = false
-		slo.Status.Message = fmt.Sprintf("Failed to sync: %v", err)
-		slo.Status.LastSync = metav1.Now()
-		if err := r.Status().Update(ctx, &slo); err != nil {
-			logger.Error(err, "failed to update SLO status")
-		}
-		// Return error without requeue
-		return ctrl.Result{}, nil
+		return fail(fmt.Errorf("write SLO: %w", err))
 	}
 
 	slo.Status.Synced = true
-	slo.Status.Message = "Successfully synced to Grafana"
+	slo.Status.Message = "Synced to Grafana"
 	slo.Status.LastSync = metav1.Now()
-	if forceSyncTriggered {
+	slo.Status.SLOID = uid
+	slo.Status.SLOHash = hash
+	if forced {
 		slo.Status.LastForceSyncAnnotation = forceSync
 	}
-
 	if err := r.Status().Update(ctx, &slo); err != nil {
-		logger.Error(err, "failed to update SLO status")
+		return ctrl.Result{}, err
 	}
 
-	if slo.Annotations == nil {
-		slo.Annotations = map[string]string{}
-	}
-	slo.Annotations[hashKey] = payloadHashStr
-	if err := r.Update(ctx, &slo); err != nil {
-		logger.Error(err, "failed to update hash annotation")
-	}
-
-	return ctrl.Result{}, nil
+	logger.Info("SLO synced to Grafana", "uid", uid, "created", !exists)
+	return requeueAfterResync(), nil
 }
 
-// Helper functions without receiver since they don't use it
-func checkSLOExists(url, apiKey, uid string) (bool, error) {
-	getURL := fmt.Sprintf("%s/api/plugins/grafana-slo-app/resources/v1/slo/%s", strings.TrimSuffix(url, "/"), uid)
-	req, _ := http.NewRequest("GET", getURL, nil)
-	req.Header.Set("Authorization", "Bearer "+apiKey)
-
-	resp, err := http.DefaultClient.Do(req)
-	if err != nil {
-		return false, err
+// BuildSLOPayload returns the body sent to the SLO API. It makes no network
+// calls, so dry-run uses it to show exactly what would be sent.
+func BuildSLOPayload(slo *monitoringv1alpha1.GrafanaSLO, clusterID string) (map[string]any, error) {
+	spec := &slo.Spec
+	if spec.Indicator.Type != "ratio" {
+		return nil, grafanautil.Permanent(fmt.Errorf(
+			"spec.indicator.type %q is not supported; only \"ratio\" is", spec.Indicator.Type))
 	}
-	defer resp.Body.Close()
-	return resp.StatusCode == 200, nil
+	good := strings.TrimSpace(spec.Indicator.Params["good"])
+	total := strings.TrimSpace(spec.Indicator.Params["total"])
+	if good == "" || total == "" {
+		return nil, grafanautil.Permanent(fmt.Errorf("spec.indicator.params must set both good and total"))
+	}
+	if spec.Target <= 0 || spec.Target >= 100 {
+		return nil, grafanautil.Permanent(fmt.Errorf("spec.target %v must be a percentage between 0 and 100, e.g. 99.9", spec.Target))
+	}
+	if strings.TrimSpace(spec.TimeWindow) == "" {
+		return nil, grafanautil.Permanent(fmt.Errorf("spec.timeWindow must be set, e.g. 30d"))
+	}
+
+	// Labels are sent as a list. Sort it so the payload, and so its hash,
+	// is the same every time; map order in Go is random.
+	merged := grafanautil.WithOwnerLabels(spec.Labels, clusterID)
+	keys := make([]string, 0, len(merged))
+	for k := range merged {
+		keys = append(keys, k)
+	}
+	slices.Sort(keys)
+	labels := make([]map[string]string, 0, len(keys))
+	for _, k := range keys {
+		labels = append(labels, map[string]string{"key": k, "value": merged[k]})
+	}
+
+	ratio := map[string]any{
+		"successMetric": map[string]any{"prometheusMetric": cleanPrometheusQuery(good), "type": "query"},
+		"totalMetric":   map[string]any{"prometheusMetric": cleanPrometheusQuery(total), "type": "query"},
+	}
+	if len(spec.Grouping) > 0 {
+		ratio["groupByLabels"] = spec.Grouping
+	}
+
+	payload := map[string]any{
+		"uuid":        grafanautil.GenerateSLOUID(slo.Namespace, slo.Name),
+		"name":        spec.Title,
+		"description": spec.Description,
+		"labels":      labels,
+		"objectives":  []map[string]any{{"value": spec.Target / 100.0, "window": spec.TimeWindow}},
+		"query":       map[string]any{"type": "ratio", "ratio": ratio},
+		"destinationDatasource": map[string]any{
+			"type": "prometheus",
+			"uid":  spec.Indicator.Source,
+		},
+	}
+
+	// Grafana generates fast- and slow-burn alert rules itself; their windows
+	// and thresholds are fixed by Grafana and cannot be set through the API.
+	if spec.Alert != nil && spec.Alert.Enabled && !spec.DisableAlert {
+		empty := func() map[string]any {
+			return map[string]any{"annotations": []map[string]string{}, "labels": []map[string]string{}}
+		}
+		alerting := empty()
+		alerting["fastBurn"] = empty()
+		alerting["slowBurn"] = empty()
+		payload["alerting"] = alerting
+	}
+	return payload, nil
 }
 
-func createSLOInGrafana(url, apiKey string, payload []byte) error {
-	postURL := fmt.Sprintf("%s/api/plugins/grafana-slo-app/resources/v1/slo", strings.TrimSuffix(url, "/"))
-	req, _ := http.NewRequest("POST", postURL, bytes.NewReader(payload))
-	req.Header.Set("Authorization", "Bearer "+apiKey)
-	req.Header.Set("Content-Type", "application/json")
+// deleteSLO deletes the SLO from Grafana if this cluster owns it.
+func deleteSLO(ctx context.Context, cfg grafanautil.Config, uid string) error {
+	logger := log.FromContext(ctx)
+	path := sloPath + "/" + url.PathEscape(uid)
 
-	resp, err := http.DefaultClient.Do(req)
+	var remote remoteSLO
+	err := cfg.Do(ctx, "GET", path, nil, &remote)
+	if grafanautil.IsNotFound(err) {
+		return nil
+	}
 	if err != nil {
-		return err
+		return fmt.Errorf("check SLO before delete: %w", err)
 	}
-	defer resp.Body.Close()
-	if resp.StatusCode >= 300 {
-		body, _ := io.ReadAll(resp.Body)
-		return fmt.Errorf("POST failed: %s", string(body))
+	if o := remote.ownership(cfg.ClusterID); o != grafanautil.Owned {
+		logger.Info("not deleting SLO from Grafana", "uid", uid, "reason", o.String())
+		return nil
 	}
+
+	if err := cfg.Do(ctx, "DELETE", path, nil, nil); err != nil && !grafanautil.IsNotFound(err) {
+		return fmt.Errorf("delete SLO: %w", err)
+	}
+	logger.Info("SLO deleted from Grafana", "uid", uid)
 	return nil
 }
 
-func updateSLOInGrafana(url, apiKey, uid string, payload []byte) error {
-	putURL := fmt.Sprintf("%s/api/plugins/grafana-slo-app/resources/v1/slo/%s", strings.TrimSuffix(url, "/"), uid)
-	req, _ := http.NewRequest("PUT", putURL, bytes.NewReader(payload))
-	req.Header.Set("Authorization", "Bearer "+apiKey)
-	req.Header.Set("Content-Type", "application/json")
+// cleanupOrphanedSLOs deletes SLOs this cluster created whose CR no longer exists.
+func (r *GrafanaSLOReconciler) cleanupOrphanedSLOs(ctx context.Context, cfg grafanautil.Config) {
+	logger := log.FromContext(ctx)
 
-	resp, err := http.DefaultClient.Do(req)
-	if err != nil {
-		return err
+	var list struct {
+		SLOs []remoteSLO `json:"slos"`
 	}
-	defer resp.Body.Close()
-	if resp.StatusCode >= 300 {
-		body, _ := io.ReadAll(resp.Body)
-		return fmt.Errorf("PUT failed: %s", string(body))
-	}
-	return nil
-}
-
-func (r *GrafanaSLOReconciler) periodicOrphanedSLOCleanup(ctx context.Context, interval time.Duration) {
-	logger := log.FromContext(ctx).WithName("periodic-orphaned-cleanup")
-	for {
-		r.cleanupOrphanedSLOs(ctx, logger)
-		time.Sleep(interval)
-	}
-}
-
-func (r *GrafanaSLOReconciler) cleanupOrphanedSLOs(ctx context.Context, logger logr.Logger) {
-	grafanaURL := os.Getenv("GRAFANA_CLOUD_URL")
-	apiKey := os.Getenv("GRAFANA_CLOUD_API_KEY")
-	clusterID := os.Getenv("CLUSTER_ID")
-	if grafanaURL == "" || apiKey == "" {
-		logger.Error(fmt.Errorf("missing config"), "GRAFANA_CLOUD_URL and/or GRAFANA_CLOUD_API_KEY not set")
-		return
-	}
-	if clusterID == "" {
-		logger.Error(fmt.Errorf("missing config"), "CLUSTER_ID not set")
+	if err := cfg.Do(ctx, "GET", sloPath, nil, &list); err != nil {
+		logger.Error(err, "failed to list SLOs in Grafana")
 		return
 	}
 
-	// 1. List all SLOs in Grafana Cloud
-	listURL := fmt.Sprintf("%s/api/plugins/grafana-slo-app/resources/v1/slo", strings.TrimSuffix(grafanaURL, "/"))
-	httpReq, _ := http.NewRequest("GET", listURL, nil)
-	httpReq.Header.Set("Authorization", "Bearer "+apiKey)
-	httpReq.Header.Set("Content-Type", "application/json")
-	httpReq.Header.Set("Accept", "application/json")
-
-	resp, err := http.DefaultClient.Do(httpReq)
-	if err != nil {
-		logger.Error(err, "Failed to list SLOs from Grafana Cloud")
+	var crs monitoringv1alpha1.GrafanaSLOList
+	if err := r.List(ctx, &crs); err != nil {
+		logger.Error(err, "failed to list GrafanaSLO resources")
 		return
 	}
-	defer resp.Body.Close()
-
-	if resp.StatusCode != 200 {
-		body, _ := io.ReadAll(resp.Body)
-		logger.Error(
-			fmt.Errorf("unexpected status code: %d, body: %s", resp.StatusCode, string(body)),
-			"Failed to list SLOs from Grafana Cloud")
-		return
+	wanted := make(map[string]bool, len(crs.Items))
+	for _, cr := range crs.Items {
+		wanted[grafanautil.GenerateSLOUID(cr.Namespace, cr.Name)] = true
 	}
 
-	body, _ := io.ReadAll(resp.Body)
-	logger.Info("Raw API response", "response", string(body))
-
-	var response struct {
-		SLOs []map[string]any `json:"slos"`
-	}
-	if err := json.Unmarshal(body, &response); err != nil {
-		logger.Error(err, "Failed to parse SLO list from Grafana Cloud")
-		return
-	}
-
-	logger.Info("Found SLOs in Grafana", "count", len(response.SLOs))
-
-	// 2. Build a set of UIDs for operator-created SLOs in Grafana Cloud (same cluster only)
-	operatorSLOUIDs := make(map[string]struct{})
-	for _, slo := range response.SLOs {
-		logger.Info("Processing SLO", "slo", slo)
-		labels, ok := slo["labels"].([]any)
-		if !ok {
-			logger.Info("SLO has no labels or invalid format", "slo", slo)
+	for _, s := range list.SLOs {
+		if s.UUID == "" || wanted[s.UUID] || s.ownership(cfg.ClusterID) != grafanautil.Owned {
 			continue
 		}
-
-		isOperatorCreated := false
-		isSameCluster := false
-		for _, label := range labels {
-			labelMap, ok := label.(map[string]any)
-			if !ok {
-				continue
-			}
-			if key, ok := labelMap["key"].(string); ok && key == "createdby" {
-				if value, ok := labelMap["value"].(string); ok && value == "operator" {
-					isOperatorCreated = true
-				}
-			}
-			if key, ok := labelMap["key"].(string); ok && key == "cluster" {
-				if value, ok := labelMap["value"].(string); ok && value == clusterID {
-					isSameCluster = true
-				}
-			}
-		}
-
-		if !isOperatorCreated {
-			logger.Info("SLO not created by operator", "slo", slo)
-			continue
-		}
-		// Only consider SLOs from the same cluster
-		if !isSameCluster {
-			logger.Info("SLO belongs to different cluster", "slo", slo)
-			continue
-		}
-
-		uid, ok := slo["uuid"].(string)
-		if !ok {
-			logger.Info("SLO has no uuid or invalid format", "slo", slo)
-			continue
-		}
-		operatorSLOUIDs[uid] = struct{}{}
-		logger.Info("Found operator-created SLO", "uid", uid)
-	}
-
-	logger.Info("Found operator-created SLOs", "count", len(operatorSLOUIDs))
-
-	// 3. Get all SLOs from the cluster
-	var slos monitoringv1alpha1.GrafanaSLOList
-	if err := r.List(ctx, &slos); err != nil {
-		logger.Error(err, "Failed to list SLOs from cluster")
-		return
-	}
-
-	logger.Info("Found SLOs in cluster", "count", len(slos.Items))
-
-	// 4. Build a set of UIDs for SLOs in the cluster
-	clusterSLOUIDs := make(map[string]struct{})
-	for _, slo := range slos.Items {
-		// Generate UID using the same method as in Reconcile
-		hash := sha256.Sum256(fmt.Appendf(nil, "%s/%s", slo.Namespace, slo.Name))
-		uid := hex.EncodeToString(hash[:12])[:20]
-		clusterSLOUIDs[uid] = struct{}{}
-		logger.Info("Found cluster SLO", "uid", uid, "name", slo.Name, "namespace", slo.Namespace)
-	}
-
-	// 5. Delete orphaned SLOs
-	for uid := range operatorSLOUIDs {
-		if _, exists := clusterSLOUIDs[uid]; !exists {
-			logger.Info("Found orphaned SLO, attempting deletion", "uid", uid)
-			deleteURL := fmt.Sprintf("%s/api/plugins/grafana-slo-app/resources/v1/slo/%s",
-				strings.TrimSuffix(grafanaURL, "/"), uid)
-			delReq, _ := http.NewRequest("DELETE", deleteURL, nil)
-			delReq.Header.Set("Authorization", "Bearer "+apiKey)
-
-			delResp, err := http.DefaultClient.Do(delReq)
-			if err != nil {
-				logger.Error(err, "Failed to delete orphaned SLO", "uid", uid)
-				continue
-			}
-			delResp.Body.Close()
-
-			if delResp.StatusCode >= 300 {
-				logger.Error(
-					fmt.Errorf("unexpected status code: %d", delResp.StatusCode),
-					"Failed to delete orphaned SLO",
-					"uid", uid)
-				continue
-			}
-
-			logger.Info("🗑️ Deleted orphaned SLO", "uid", uid)
+		logger.Info("deleting orphaned SLO", "uid", s.UUID, "name", s.Name)
+		if err := deleteSLO(ctx, cfg, s.UUID); err != nil {
+			logger.Error(err, "failed to delete orphaned SLO", "uid", s.UUID)
 		}
 	}
 }
 
 func (r *GrafanaSLOReconciler) SetupWithManager(mgr ctrl.Manager) error {
-	// Fire on spec changes (generation bump) OR annotation changes (force-sync).
-	// Status-only updates are still filtered out because neither condition matches.
-	go r.periodicOrphanedSLOCleanup(context.Background(), time.Hour)
-
-	return ctrl.NewControllerManagedBy(mgr).
+	if err := ctrl.NewControllerManagedBy(mgr).
 		For(&monitoringv1alpha1.GrafanaSLO{}).
-		WithEventFilter(predicate.Or(
-			predicate.GenerationChangedPredicate{},
-			predicate.AnnotationChangedPredicate{},
-		)).
-		Complete(r)
+		WithEventFilter(eventFilter()).
+		Complete(r); err != nil {
+		return err
+	}
+	return addPeriodicCleanup(mgr, "slo-orphan-cleanup", r.cleanupOrphanedSLOs)
 }
 
-// Helper function to clean Prometheus queries by removing sum and rate functions
-func cleanPrometheusQuery(query string) string {
-	// Remove sum function
-	query = strings.TrimSuffix(strings.TrimPrefix(query, "sum("), ")")
-	// Remove rate function
-	query = strings.TrimSuffix(strings.TrimPrefix(query, "rate("), ")")
-	// Remove time ranges like [5m], [1h], etc.
-	query = regexp.MustCompile(`\[\d+[smhdwy]\]`).ReplaceAllString(query, "")
-	return query
+// trailingRange matches a range selector at the end of a query, like [5m].
+var trailingRange = regexp.MustCompile(`\[\s*\d+[smhdwy]\s*\]\s*$`)
+
+// cleanPrometheusQuery turns "sum(rate(metric{...}[5m]))" into "metric{...}".
+// The SLO API expects a plain metric selector and adds rate and sum itself.
+// Only a sum(...) or rate(...) wrapping the whole query is removed; anything
+// else, such as "sum by (job) (...)", is sent unchanged.
+func cleanPrometheusQuery(q string) string {
+	q = strings.TrimSpace(q)
+	if inner, ok := unwrapCall(q, "sum"); ok {
+		q = inner
+	}
+	if inner, ok := unwrapCall(q, "rate"); ok {
+		q = strings.TrimSpace(trailingRange.ReplaceAllString(inner, ""))
+	}
+	return q
+}
+
+// unwrapCall returns the argument of fn(...) if that call wraps the whole of
+// q, with balanced parentheses. Parentheses inside quoted label values are
+// ignored.
+func unwrapCall(q, fn string) (string, bool) {
+	prefix := fn + "("
+	if !strings.HasPrefix(q, prefix) || !strings.HasSuffix(q, ")") {
+		return q, false
+	}
+	depth := 0
+	var quote byte
+	for i := len(fn); i < len(q); i++ {
+		c := q[i]
+		switch {
+		case quote != 0 && c == '\\':
+			i++ // skip the escaped character
+		case quote != 0:
+			if c == quote {
+				quote = 0
+			}
+		case c == '"' || c == '\'' || c == '`':
+			quote = c
+		case c == '(':
+			depth++
+		case c == ')':
+			depth--
+			if depth == 0 && i != len(q)-1 {
+				return q, false // the call closes before the end of the query
+			}
+		}
+	}
+	if depth != 0 {
+		return q, false
+	}
+	return strings.TrimSpace(q[len(prefix) : len(q)-1]), true
 }

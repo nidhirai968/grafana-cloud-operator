@@ -1,128 +1,143 @@
 package grafanautil
 
 import (
-	"bytes"
 	"context"
-	"encoding/json"
 	"fmt"
-	"io"
-	"net/http"
 	"strings"
 	"sync"
+	"time"
 )
+
+// folderCacheTTL bounds how long a folder UID is trusted. If someone deletes
+// the folder in the Grafana UI, the operator picks up the new one after this.
+const folderCacheTTL = 10 * time.Minute
+
+// folderPageSize is the page size used when listing folders.
+const folderPageSize = 1000
+
+// maxFolderAttempts bounds the list/create loop when Grafana reports that the
+// folder already exists but it cannot be found in the list.
+const maxFolderAttempts = 3
+
+type folderEntry struct {
+	uid     string
+	expires time.Time
+}
 
 var (
-	folderCache sync.Map // map[string]folderUID
-	folderLocks = make(map[string]*sync.Mutex)
-	lockGuard   sync.Mutex
+	folderMu    sync.Mutex
+	folderCache = map[string]folderEntry{}
+	folderLocks = map[string]*sync.Mutex{}
 )
 
-// ResolveOrCreateFolderUID ensures the folder exists and returns its UID and ID.
-// Uses shared folder cache and per-folder locks to prevent duplicate creation.
-func ResolveOrCreateFolderUID(ctx context.Context, grafanaURL, apiKey, folderName string) (int, string, error) {
-	baseURL := strings.TrimSuffix(grafanaURL, "/")
-	client := http.DefaultClient
+// ResolveOrCreateFolderUID returns the UID of the folder with the given title,
+// creating the folder if it does not exist.
+//
+// A per-folder lock stops two controllers from creating the same folder at
+// once. The lock is taken exactly once per call; retries happen in a loop,
+// never by calling this function again while the lock is held.
+func ResolveOrCreateFolderUID(ctx context.Context, cfg Config, title string) (string, error) {
+	title = strings.TrimSpace(title)
+	if title == "" {
+		return "", fmt.Errorf("folder name must not be empty")
+	}
+	key := cfg.URL + "\x00" + strings.ToLower(title)
 
-	// Check cache
-	if uid, ok := folderCache.Load(folderName); ok {
-		return 0, uid.(string), nil
+	if uid, ok := cachedFolder(key); ok {
+		return uid, nil
 	}
 
-	// Lock for this folder name to avoid race between controllers
-	lock := getFolderLock(folderName)
+	lock := folderLock(key)
 	lock.Lock()
 	defer lock.Unlock()
 
-	// Recheck cache inside lock
-	if uid, ok := folderCache.Load(folderName); ok {
-		return 0, uid.(string), nil
+	if uid, ok := cachedFolder(key); ok {
+		return uid, nil
 	}
 
-	// Step 1: List folders
-	getReq, err := http.NewRequestWithContext(
-		ctx,
-		"GET",
-		fmt.Sprintf("%s/api/folders", baseURL),
-		nil,
-	)
-	if err != nil {
-		return 0, "", fmt.Errorf("failed to create GET request: %w", err)
-	}
-	getReq.Header.Set("Authorization", "Bearer "+apiKey)
-
-	resp, err := client.Do(getReq)
-	if err != nil {
-		return 0, "", fmt.Errorf("failed to list folders: %w", err)
-	}
-	defer resp.Body.Close()
-
-	if resp.StatusCode >= 300 {
-		body, _ := io.ReadAll(resp.Body)
-		return 0, "", fmt.Errorf("failed to list folders: %s - %s", resp.Status, string(body))
-	}
-
-	var folders []map[string]any
-	if err := json.NewDecoder(resp.Body).Decode(&folders); err != nil {
-		return 0, "", fmt.Errorf("failed to decode folders: %w", err)
-	}
-
-	for _, f := range folders {
-		if title, ok := f["title"].(string); ok && strings.EqualFold(title, folderName) {
-			id := int(f["id"].(float64))
-			uid := f["uid"].(string)
-			folderCache.Store(folderName, uid)
-			return id, uid, nil
+	var lastErr error
+	for attempt := 0; attempt < maxFolderAttempts; attempt++ {
+		uid, found, err := findFolder(ctx, cfg, title)
+		if err != nil {
+			return "", err
 		}
+		if found {
+			storeFolder(key, uid)
+			return uid, nil
+		}
+
+		var created struct {
+			UID string `json:"uid"`
+		}
+		err = cfg.Do(ctx, "POST", "/api/folders", map[string]string{"title": title}, &created)
+		if err == nil && created.UID != "" {
+			storeFolder(key, created.UID)
+			return created.UID, nil
+		}
+		if err == nil {
+			return "", fmt.Errorf("grafana created folder %q but returned no UID", title)
+		}
+		if !IsConflict(err) {
+			return "", fmt.Errorf("create folder %q: %w", title, err)
+		}
+		// Someone else created it between our list and our create. List again.
+		lastErr = err
 	}
-
-	// Step 2: Create folder if not found
-	bodyData := map[string]string{"title": folderName}
-	reqBody, _ := json.Marshal(bodyData)
-
-	postReq, err := http.NewRequest("POST", fmt.Sprintf("%s/api/folders", baseURL), bytes.NewReader(reqBody))
-	if err != nil {
-		return 0, "", fmt.Errorf("failed to create POST request: %w", err)
-	}
-	postReq.Header.Set("Authorization", "Bearer "+apiKey)
-	postReq.Header.Set("Content-Type", "application/json")
-
-	resp, err = client.Do(postReq)
-	if err != nil {
-		return 0, "", fmt.Errorf("failed to create folder: %w", err)
-	}
-	defer resp.Body.Close()
-
-	if resp.StatusCode == 412 || resp.StatusCode == 409 {
-		// Retry list in case another controller created it
-		return ResolveOrCreateFolderUID(ctx, grafanaURL, apiKey, folderName)
-	}
-
-	if resp.StatusCode >= 300 {
-		body, _ := io.ReadAll(resp.Body)
-		return 0, "", fmt.Errorf("failed to create folder: %s - %s", resp.Status, string(body))
-	}
-
-	var created map[string]any
-	if err := json.NewDecoder(resp.Body).Decode(&created); err != nil {
-		return 0, "", fmt.Errorf("failed to decode folder response: %w", err)
-	}
-
-	id := int(created["id"].(float64))
-	uid := created["uid"].(string)
-	folderCache.Store(folderName, uid)
-
-	return id, uid, nil
+	return "", fmt.Errorf("folder %q exists in Grafana but could not be found by listing: %w", title, lastErr)
 }
 
-// getFolderLock returns a mutex for the given folder name.
-func getFolderLock(folderName string) *sync.Mutex {
-	lockGuard.Lock()
-	defer lockGuard.Unlock()
+// InvalidateFolder forgets a cached folder UID, e.g. after Grafana reports
+// that the folder no longer exists.
+func InvalidateFolder(cfg Config, title string) {
+	folderMu.Lock()
+	defer folderMu.Unlock()
+	delete(folderCache, cfg.URL+"\x00"+strings.ToLower(strings.TrimSpace(title)))
+}
 
-	if m, ok := folderLocks[folderName]; ok {
+func findFolder(ctx context.Context, cfg Config, title string) (string, bool, error) {
+	for page := 1; ; page++ {
+		var folders []struct {
+			UID   string `json:"uid"`
+			Title string `json:"title"`
+		}
+		path := fmt.Sprintf("/api/folders?limit=%d&page=%d", folderPageSize, page)
+		if err := cfg.Do(ctx, "GET", path, nil, &folders); err != nil {
+			return "", false, fmt.Errorf("list folders: %w", err)
+		}
+		for _, f := range folders {
+			if strings.EqualFold(f.Title, title) && f.UID != "" {
+				return f.UID, true, nil
+			}
+		}
+		if len(folders) < folderPageSize {
+			return "", false, nil
+		}
+	}
+}
+
+func cachedFolder(key string) (string, bool) {
+	folderMu.Lock()
+	defer folderMu.Unlock()
+	e, ok := folderCache[key]
+	if !ok || time.Now().After(e.expires) {
+		return "", false
+	}
+	return e.uid, true
+}
+
+func storeFolder(key, uid string) {
+	folderMu.Lock()
+	defer folderMu.Unlock()
+	folderCache[key] = folderEntry{uid: uid, expires: time.Now().Add(folderCacheTTL)}
+}
+
+func folderLock(key string) *sync.Mutex {
+	folderMu.Lock()
+	defer folderMu.Unlock()
+	if m, ok := folderLocks[key]; ok {
 		return m
 	}
 	m := &sync.Mutex{}
-	folderLocks[folderName] = m
+	folderLocks[key] = m
 	return m
 }
