@@ -30,6 +30,12 @@ func TestEveryExampleRenders(t *testing.T) {
 	if err != nil || len(files) == 0 {
 		t.Fatalf("no example files found: %v", err)
 	}
+	// The samples also appear in the OperatorHub catalog (alm-examples).
+	samples, err := filepath.Glob("../../config/samples/monitoring_*.yaml")
+	if err != nil || len(samples) != 3 {
+		t.Fatalf("want 3 samples in config/samples, found %d: %v", len(samples), err)
+	}
+	files = append(files, samples...)
 	for _, f := range files {
 		var out bytes.Buffer
 		if err := RunFile(f, &out); err != nil {

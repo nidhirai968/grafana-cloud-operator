@@ -1,6 +1,13 @@
-# Image name and tag
-IMG ?= ghcr.io/nidhirai968/grafana-cloud-operator:v1.1.0
+# Release version (no leading v), image name and tag
+VERSION ?= 1.1.0
+IMG ?= ghcr.io/nidhirai968/grafana-cloud-operator:v$(VERSION)
 PLATFORMS ?= linux/amd64,linux/arm64
+
+# OLM bundle. REPLACES is the previous bundle version this one upgrades from.
+REPLACES ?=
+BUNDLE_IMG ?= ghcr.io/nidhirai968/grafana-cloud-operator-bundle:v$(VERSION)
+OPERATOR_SDK_VERSION ?= v1.42.3
+OPERATOR_SDK ?= $(CURDIR)/bin/operator-sdk-$(OPERATOR_SDK_VERSION)
 
 CONTROLLER_GEN ?= go run sigs.k8s.io/controller-tools/cmd/controller-gen@v0.23.0
 GOVULNCHECK ?= go run golang.org/x/vuln/cmd/govulncheck@latest
@@ -10,7 +17,8 @@ ENVTEST_K8S_VERSION ?= 1.30.x
 LOCALBIN ?= $(CURDIR)/bin
 
 .PHONY: all help build test test-integration lint fmt vet vuln check generate manifests \
-	docker-build docker-buildx install uninstall deploy undeploy dry-run generate-alert generate-slo
+	docker-build docker-buildx install uninstall deploy undeploy dry-run generate-alert generate-slo \
+	bundle bundle-validate bundle-build
 
 ##@ General
 
@@ -75,6 +83,30 @@ deploy: ## Deploy the operator (create the secret first, see README)
 undeploy: ## Remove the operator from the cluster (keeps the namespace and secret)
 	kubectl delete -f config/manager/deployment.yaml --ignore-not-found
 	kubectl delete -f config/rbac/ --ignore-not-found
+
+##@ OLM bundle (OperatorHub)
+
+bundle: ## Generate bundle/ for VERSION from config/ (set REPLACES for upgrades)
+	go run ./hack/bundle -version $(VERSION) -image $(IMG) -replaces "$(REPLACES)" -out bundle
+
+# The download is checked against the hashes pinned in hack/operator-sdk.sha256;
+# update that file when changing OPERATOR_SDK_VERSION.
+$(OPERATOR_SDK): hack/operator-sdk.sha256
+	mkdir -p $(dir $(OPERATOR_SDK))
+	asset=operator-sdk_$$(go env GOOS)_$$(go env GOARCH); \
+	want=$$(awk -v a="$$asset" '$$2 == a { print $$1 }' hack/operator-sdk.sha256); \
+	test -n "$$want" || { echo "no pinned hash for $$asset"; exit 1; }; \
+	curl -sSfL -o $(OPERATOR_SDK).tmp https://github.com/operator-framework/operator-sdk/releases/download/$(OPERATOR_SDK_VERSION)/$$asset; \
+	got=$$(shasum -a 256 $(OPERATOR_SDK).tmp | awk '{ print $$1 }'); \
+	if [ "$$got" != "$$want" ]; then rm -f $(OPERATOR_SDK).tmp; echo "checksum mismatch for $$asset"; exit 1; fi
+	chmod +x $(OPERATOR_SDK).tmp
+	mv $(OPERATOR_SDK).tmp $(OPERATOR_SDK)
+
+bundle-validate: bundle $(OPERATOR_SDK) ## Validate bundle/ with OperatorHub's checks
+	$(OPERATOR_SDK) bundle validate ./bundle --select-optional suite=operatorframework
+
+bundle-build: bundle ## Build the bundle image BUNDLE_IMG
+	docker build --provenance=false -f bundle/bundle.Dockerfile -t $(BUNDLE_IMG) bundle
 
 ##@ Local development
 
