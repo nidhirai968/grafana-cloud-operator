@@ -1,0 +1,17 @@
+apiVersion: monitoring.grafana-operator.io/v1alpha1
+kind: GrafanaSLO
+metadata:
+  name: api-availability
+spec:
+  title: API Availability
+  description: 99.9% of requests succeed
+  target: 99.9
+  timeWindow: 30d
+  indicator:
+    type: ratio
+    source: grafanacloud-prom
+    params:
+      good: 'http_requests_total{status!~"5.."}'
+      total: http_requests_total
+  labels:
+    team: platform

@@ -49,6 +49,11 @@ jobs:
           make manifests generate
           git diff --exit-code -- config/crd api/ || (echo "Run 'make manifests generate' and commit the result" && exit 1)
 
+      - name: Check the OLM bundle is up to date and valid
+        run: |
+          make bundle-validate
+          git diff --exit-code -- bundle/ || (echo "Run 'make bundle' and commit the result" && exit 1)
+
       - name: Check for known vulnerabilities
         run: go run golang.org/x/vuln/cmd/govulncheck@latest ./...
 

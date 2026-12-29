@@ -1,0 +1,14 @@
+apiVersion: monitoring.grafana-operator.io/v1alpha1
+kind: GrafanaDashboard
+metadata:
+  name: my-service-overview
+spec:
+  title: My Service Overview
+  folder: my-service
+  labels:
+    team: platform
+  json: |
+    {
+      "title": "My Service Overview",
+      "panels": []
+    }

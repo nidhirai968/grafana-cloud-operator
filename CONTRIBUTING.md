@@ -58,7 +58,7 @@ The easiest place to start is open issues tagged `good first issue`. A few areas
 
 1. Create a branch from `main`: `git checkout -b my-feature`
 2. Make your changes, including tests where appropriate
-3. Run `make check` and `make lint` to ensure nothing is broken. If you changed anything in `api/`, run `make manifests generate` and commit the result (CI checks this)
+3. Run `make check` and `make lint` to ensure nothing is broken. If you changed anything in `api/`, run `make manifests generate` and commit the result (CI checks this). If you changed `api/`, `config/` or the CSV text in `config/manifests/`, also run `make bundle` and commit `bundle/` (CI checks this too)
 4. Open a pull request with a clear description of what changed and why
 5. Link any relevant issues
 
@@ -72,6 +72,19 @@ Please keep PRs focused — one thing per PR makes review faster.
 - Controller-runtime patterns — follow the existing reconciler structure
 - Errors should be returned and requeued where appropriate (prefer `ctrl.Result{}, err` over `ctrl.Result{}, nil` for transient failures)
 - Log messages use the structured `logger.Info` / `logger.Error` style — avoid bare `fmt.Println`
+
+---
+
+## Releasing (maintainers)
+
+1. Set `VERSION` in the `Makefile` and the image tag in `config/manager/deployment.yaml` to the new version.
+2. Regenerate the OLM bundle, naming the version it upgrades from:
+   ```bash
+   make bundle-validate REPLACES=1.1.0   # previous released version
+   ```
+   `bundle/` is generated from `config/`; edit the catalog text in `config/manifests/csv-base.yaml`, never `bundle/` itself.
+3. Merge to `main`, then tag: `git tag vX.Y.Z && git push origin vX.Y.Z`. CI publishes the image and the GitHub release.
+4. For OperatorHub, copy `bundle/manifests` and `bundle/metadata` into `operators/grafana-cloud-operator/X.Y.Z/` in a fork of `k8s-operatorhub/community-operators` and open a pull request there.
 
 ---
 

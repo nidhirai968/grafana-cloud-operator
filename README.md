@@ -478,6 +478,9 @@ make manifests generate
 # Build Docker image
 make docker-build IMG=my-registry/grafana-cloud-operator:dev
 
+# Regenerate and validate the OLM bundle (OperatorHub) after changing config/
+make bundle-validate
+
 # Run locally against your current kubeconfig
 go run .
 ```
@@ -498,7 +501,10 @@ grafana-cloud-operator/
 │   ├── crd/bases/          # Generated CRD manifests
 │   ├── rbac/               # ServiceAccount, ClusterRole, leader election Role
 │   ├── manager/            # Namespace and Deployment
-│   └── samples/            # Secret template (not applied by make deploy)
+│   ├── manifests/          # OLM CSV text and icon, used by make bundle
+│   └── samples/            # Example resources and the Secret template (not applied by make deploy)
+├── bundle/                 # Generated OLM bundle for OperatorHub (make bundle)
+├── hack/bundle/            # Generator for bundle/
 ├── test/testdata/          # Example resources, checked by the test suite
 └── main.go
 ```
