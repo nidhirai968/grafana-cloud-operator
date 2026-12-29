@@ -13,7 +13,7 @@ CONTROLLER_GEN ?= go run sigs.k8s.io/controller-tools/cmd/controller-gen@v0.23.0
 GOVULNCHECK ?= go run golang.org/x/vuln/cmd/govulncheck@latest
 GOLANGCI_LINT ?= go run github.com/golangci/golangci-lint/v2/cmd/golangci-lint@latest
 SETUP_ENVTEST ?= go run sigs.k8s.io/controller-runtime/tools/setup-envtest@latest
-ENVTEST_K8S_VERSION ?= 1.30.x
+ENVTEST_K8S_VERSION ?= 1.37.x
 LOCALBIN ?= $(CURDIR)/bin
 
 .PHONY: all help build test test-integration lint fmt vet vuln check generate manifests \
