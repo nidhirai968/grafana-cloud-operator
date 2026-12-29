@@ -1,6 +1,6 @@
 # Build stage. It runs on the build machine's own architecture and
 # cross-compiles, so multi-arch builds need no emulation.
-FROM --platform=$BUILDPLATFORM golang:1.26.12-alpine AS builder
+FROM --platform=$BUILDPLATFORM golang:1.27.5-alpine AS builder
 ARG TARGETOS=linux
 ARG TARGETARCH
 
