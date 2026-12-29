@@ -67,7 +67,10 @@ spec:
     and the operator keeps Grafana Cloud in sync.
 
     This project is independent and not affiliated with or endorsed by Grafana Labs.
-    For self-hosted Grafana, see the official grafana-operator.
+    It focuses on SLOs and on several clusters sharing one Grafana Cloud org. For deploying
+    Grafana itself, or for managing datasources, contact points, notification policies and
+    other Grafana resources, see the official grafana-operator by Grafana Labs, which also
+    supports Grafana Cloud.
 
     ### Features
 

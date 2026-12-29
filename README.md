@@ -17,7 +17,10 @@ A Kubernetes operator that manages **Grafana Cloud dashboards, alert rules, and 
 **It's probably not the right fit if:**
 - You have only a handful of dashboards and manage them manually
 - You prefer UI-based workflows and don't want YAML-defined observability
-- You're running self-hosted Grafana — the official [grafana/grafana-operator](https://github.com/grafana/grafana-operator) is better suited for that
+- You're running self-hosted Grafana, or want Kubernetes to deploy Grafana itself
+- You need to manage more than dashboards, alert rules and SLOs, such as datasources, contact points or notification policies
+
+For those cases, use the official [grafana/grafana-operator](https://github.com/grafana/grafana-operator). See [how the two compare](#relationship-to-the-official-grafana-operator).
 
 ---
 
@@ -451,9 +454,16 @@ Multiple clusters can point at the same Grafana Cloud org as long as each has a 
 
 ## Relationship to the official Grafana operator
 
-The official [grafana/grafana-operator](https://github.com/grafana/grafana-operator) is excellent for managing **self-hosted Grafana instances** — installing Grafana itself on Kubernetes, managing datasources, etc.
+The official [grafana/grafana-operator](https://github.com/grafana/grafana-operator), built by Grafana Labs, is the broad, general-purpose choice. It can deploy Grafana in your cluster, and it also manages external instances, including Grafana Cloud. It covers far more of Grafana than this operator: dashboards, folders, datasources, library panels, alert rule groups, contact points, notification policies, mute timings and more.
 
-This operator solves a different problem: managing the **resources inside an existing Grafana Cloud org** — alert rules, dashboards, and SLOs — as Kubernetes CRDs with GitOps lifecycle management. SLO support (via the Grafana Cloud SLO plugin API) is not available in the official operator.
+This operator is deliberately narrower. It focuses on what Grafana Cloud teams need when several services and clusters share one org:
+
+- **SLOs as code**, through the Grafana Cloud SLO app. At the time of writing, the official operator has no dedicated SLO resource.
+- **Cluster ownership**: every resource is tagged with the `CLUSTER_ID` that created it, and the operator never changes or deletes anything owned by another cluster or created by hand (see [Multi-cluster setup](#multi-cluster-setup)).
+- **Orphan cleanup**: Grafana resources whose CR no longer exists are removed, even if the operator was down when the CR was deleted.
+- **Offline tooling**: a dry-run that shows exactly what would be sent to Grafana, and CLI generators for alerts and SLOs.
+
+If you need anything beyond dashboards, alert rules and SLOs, use the official operator. The two use different API groups (`grafana.integreatly.org` and `monitoring.grafana-operator.io`), so their CRDs can be installed in the same cluster. Both define a `GrafanaDashboard` kind, so in a cluster with both, use the full name with kubectl, for example `kubectl get grafanadashboards.monitoring.grafana-operator.io`.
 
 ---
 
