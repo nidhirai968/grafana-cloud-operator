@@ -13,8 +13,9 @@ test/
 *.md
 LICENSE
 
-# Config manifests
+# Config manifests, except the CRDs that dry-run embeds
 config/
+!config/crd/bases/
 
 # IDE
 .idea/

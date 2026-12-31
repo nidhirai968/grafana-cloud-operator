@@ -14,6 +14,8 @@ COPY main.go main.go
 COPY api/ api/
 COPY controller/ controller/
 COPY internal/ internal/
+# Dry-run embeds the CRDs to validate resources the way the API server does.
+COPY config/crd/bases/ config/crd/bases/
 
 # CGO disabled for a static binary; -trimpath and -s -w for a smaller,
 # reproducible build.
