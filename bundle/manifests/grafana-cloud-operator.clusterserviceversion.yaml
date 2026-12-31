@@ -71,13 +71,13 @@ metadata:
       ]
     capabilities: Basic Install
     categories: Monitoring
-    containerImage: ghcr.io/nidhirai968/grafana-cloud-operator:v1.1.0
+    containerImage: ghcr.io/nidhirai968/grafana-cloud-operator:v1.2.0
     description: Manage Grafana Cloud dashboards, alert rules and SLOs as Kubernetes
       resources.
     operators.operatorframework.io/suggested-namespace: operators
     repository: https://github.com/nidhirai968/grafana-cloud-operator
     support: https://github.com/nidhirai968/grafana-cloud-operator/issues
-  name: grafana-cloud-operator.v1.1.0
+  name: grafana-cloud-operator.v1.2.0
 spec:
   customresourcedefinitions:
     owned:
@@ -220,7 +220,7 @@ spec:
                 - secretRef:
                     name: grafana-operator-secret
                     optional: true
-                image: ghcr.io/nidhirai968/grafana-cloud-operator:v1.1.0
+                image: ghcr.io/nidhirai968/grafana-cloud-operator:v1.2.0
                 imagePullPolicy: IfNotPresent
                 livenessProbe:
                   httpGet:
@@ -313,4 +313,5 @@ spec:
   provider:
     name: nidhirai968
     url: https://github.com/nidhirai968/grafana-cloud-operator
-  version: 1.1.0
+  replaces: grafana-cloud-operator.v1.1.0
+  version: 1.2.0
