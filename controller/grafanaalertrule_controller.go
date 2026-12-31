@@ -211,9 +211,11 @@ func validateSimpleAlert(spec *monitoringv1alpha1.GrafanaAlertRuleSpec) error {
 		return grafanautil.Permanent(fmt.Errorf("spec.condition is set automatically with spec.query: remove it"))
 	}
 	switch spec.Reducer {
-	case "", "last", "mean", "max", "min", "sum":
+	case "", "last", "mean", "max", "min":
+	case "sum":
+		return grafanautil.Permanent(fmt.Errorf("spec.reducer sum is not supported: it adds up every point in queryRange, so the result depends on Grafana's step; put increase() or sum_over_time() in the query instead"))
 	default:
-		return grafanautil.Permanent(fmt.Errorf("spec.reducer %q must be one of last, mean, max, min, sum", spec.Reducer))
+		return grafanautil.Permanent(fmt.Errorf("spec.reducer %q must be one of last, mean, max, min", spec.Reducer))
 	}
 	if spec.QueryRange != "" {
 		d, err := time.ParseDuration(spec.QueryRange)

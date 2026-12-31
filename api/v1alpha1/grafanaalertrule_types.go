@@ -40,9 +40,11 @@ type GrafanaAlertRuleSpec struct {
 	// +optional
 	Threshold *AlertThreshold `json:"threshold,omitempty"`
 	// Reducer turns the query result into one number per series before the
-	// threshold is applied (simple form). Defaults to last.
+	// threshold is applied (simple form). Defaults to last. There is no sum:
+	// it would add up every point in queryRange, so its value would depend
+	// on Grafana's step; use increase() or sum_over_time() in the query.
 	// +optional
-	// +kubebuilder:validation:Enum=last;mean;max;min;sum
+	// +kubebuilder:validation:Enum=last;mean;max;min
 	Reducer string `json:"reducer,omitempty"`
 	// QueryRange is how far back each evaluation of the query looks, as a
 	// duration such as 10m (simple form). Defaults to 10m.

@@ -242,8 +242,10 @@ An alert is written in one of two forms. Kubernetes rejects a resource that mixe
 | `query` | A PromQL or LogQL expression | required |
 | `threshold.op` | `gt` fires when the value is above `threshold.value`; `lt` fires when it is below | required |
 | `threshold.value` | The number to compare against | required |
-| `reducer` | How each series is reduced to one number: `last`, `mean`, `max`, `min` or `sum` | `last` |
+| `reducer` | How each series is reduced to one number over `queryRange`: `last`, `mean`, `max` or `min` | `last` |
 | `queryRange` | How far back each evaluation looks | `10m` |
+
+There is no `sum` reducer: it would add up every data point Grafana fetched, so its value would depend on Grafana's sampling step. To alert on a total, compute it in the query, for example `query: increase(http_requests_total[10m])` with `threshold: { op: gt, value: 1000 }`.
 
 The operator builds three steps from these: A runs the query, B reduces it, C applies the threshold and is the alert's condition. Dry-run shows them.
 

@@ -208,6 +208,7 @@ func TestOperatorEndToEnd(t *testing.T) {
 			}, "only apply to the simple form"},
 			"unknown op":      {func(s map[string]any) { s["threshold"] = map[string]any{"op": "gte", "value": 1} }, "Unsupported value"},
 			"unknown reducer": {func(s map[string]any) { s["reducer"] = "median" }, "Unsupported value"},
+			"sum reducer":     {func(s map[string]any) { s["reducer"] = "sum" }, "Unsupported value"},
 		}
 		for name, tc := range cases {
 			spec := simple()

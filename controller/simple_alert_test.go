@@ -132,6 +132,7 @@ func TestAlertValidationOfBothForms(t *testing.T) {
 		"no datasource":               {func(s *v1alpha1.GrafanaAlertRuleSpec) { s.DatasourceUID = " " }, "datasourceUid is required"},
 		"condition with query":        {func(s *v1alpha1.GrafanaAlertRuleSpec) { s.Condition = "C" }, "set automatically"},
 		"bad reducer":                 {func(s *v1alpha1.GrafanaAlertRuleSpec) { s.Reducer = "median" }, "spec.reducer"},
+		"sum reducer":                 {func(s *v1alpha1.GrafanaAlertRuleSpec) { s.Reducer = "sum" }, "sum is not supported"},
 		"bad queryRange":              {func(s *v1alpha1.GrafanaAlertRuleSpec) { s.QueryRange = "1d" }, "spec.queryRange"},
 		"threshold without query":     {func(s *v1alpha1.GrafanaAlertRuleSpec) { s.Query, s.Data, s.Condition = "", data, "A" }, "need spec.query"},
 		"full form is valid":          {func(s *v1alpha1.GrafanaAlertRuleSpec) { s.Query, s.Threshold, s.Data, s.Condition = "", nil, data, "A" }, ""},
