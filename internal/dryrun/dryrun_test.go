@@ -137,3 +137,69 @@ spec: {title: Same, json: '{"title":"Same"}'}
 		t.Errorf("unexpected warnings for matching titles: %v", results[1].Warnings)
 	}
 }
+
+// Dry-run validates against the CRDs themselves, so it rejects what
+// kubectl apply rejects, including fields the Go types would default.
+func TestRenderRejectsWhatTheAPIServerRejects(t *testing.T) {
+	cases := map[string]struct{ yaml, want string }{
+		"missing threshold value": {`
+kind: GrafanaAlertRule
+metadata: {name: x}
+spec: {title: x, folder: x, datasourceUid: p, query: up, threshold: {op: gt}}
+`, "spec.threshold.value: Required value"},
+		"missing alert title": {`
+kind: GrafanaAlertRule
+metadata: {name: x}
+spec: {folder: x, datasourceUid: p, query: up, threshold: {op: gt, value: 1}}
+`, "spec.title: Required value"},
+		"op outside the enum": {`
+kind: GrafanaAlertRule
+metadata: {name: x}
+spec: {title: x, folder: x, datasourceUid: p, query: up, threshold: {op: gte, value: 1}}
+`, `Unsupported value: "gte"`},
+		"CEL rule: both forms": {`
+kind: GrafanaAlertRule
+metadata: {name: x}
+spec: {title: x, folder: x, datasourceUid: p, query: up, threshold: {op: gt, value: 1}, condition: A, data: [{refId: A}]}
+`, "cannot both be set"},
+		"wrong type": {`
+kind: GrafanaAlertRule
+metadata: {name: x}
+spec: {title: x, folder: x, datasourceUid: p, query: up, threshold: {op: gt, value: high}}
+`, "spec.threshold.value: Invalid value"},
+		"missing dashboard title": {`
+kind: GrafanaDashboard
+metadata: {name: x}
+spec: {json: '{"title": "T"}'}
+`, "spec.title: Required value"},
+		"missing SLO title": {`
+kind: GrafanaSLO
+metadata: {name: x}
+spec:
+  target: 99.9
+  timeWindow: 30d
+  indicator: {type: ratio, source: p, params: {good: a, total: b}}
+`, "spec.title: Required value"},
+	}
+	for name, tc := range cases {
+		_, err := Render([]byte(tc.yaml), "c")
+		if err == nil || !strings.Contains(err.Error(), tc.want) {
+			t.Errorf("%s: error = %v, want one containing %q", name, err, tc.want)
+		}
+	}
+}
+
+func TestEveryCRDIsEmbedded(t *testing.T) {
+	schemasOnce.Do(loadSchemas)
+	if schemasErr != nil {
+		t.Fatal(schemasErr)
+	}
+	for _, kind := range []string{"GrafanaAlertRule", "GrafanaDashboard", "GrafanaSLO"} {
+		if schemas[kind] == nil {
+			t.Errorf("no schema embedded for %s", kind)
+		}
+	}
+	if schemas["GrafanaAlertRule"].cel == nil {
+		t.Error("the GrafanaAlertRule CEL rules were not loaded")
+	}
+}

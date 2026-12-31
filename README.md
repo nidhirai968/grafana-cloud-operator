@@ -408,7 +408,7 @@ kind: GrafanaAlertRule
 
 ## Local dry-run testing
 
-Print the exact payloads the operator would send to Grafana, and catch mistakes such as a `condition` that names no query. Dry-run never contacts Grafana or a cluster, even if your Grafana credentials are set in your shell.
+Print the exact payloads the operator would send to Grafana, and catch mistakes such as a `condition` that names no query. Dry-run checks each resource against the CRDs themselves, so it rejects exactly what `kubectl apply` would: missing required fields, values outside the allowed list, and the alert form rules. Dry-run never contacts Grafana or a cluster, even if your Grafana credentials are set in your shell.
 
 ```bash
 # Works for GrafanaAlertRule, GrafanaDashboard and GrafanaSLO,

@@ -80,6 +80,9 @@ func renderOne(raw []byte, clusterID string) (Result, error) {
 	if err := json.Unmarshal(raw, &meta); err != nil {
 		return Result{}, err
 	}
+	if err := validateAgainstCRD(meta.Kind, raw); err != nil {
+		return Result{}, err
+	}
 
 	switch meta.Kind {
 	case "GrafanaAlertRule":
