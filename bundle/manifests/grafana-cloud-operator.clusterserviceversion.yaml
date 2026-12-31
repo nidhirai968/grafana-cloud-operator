@@ -14,60 +14,18 @@ metadata:
             "annotations": {
               "summary": "Error rate above 5% for 5 minutes"
             },
-            "condition": "C",
-            "data": [
-              {
-                "datasourceUid": "grafanacloud-prom",
-                "model": {
-                  "expr": "sum(rate(http_requests_total{status=~\"5..\"}[5m])) / sum(rate(http_requests_total[5m]))",
-                  "refId": "A"
-                },
-                "refId": "A",
-                "relativeTimeRange": {
-                  "from": 600,
-                  "to": 0
-                }
-              },
-              {
-                "datasourceUid": "__expr__",
-                "model": {
-                  "expression": "A",
-                  "reducer": "last",
-                  "refId": "B",
-                  "type": "reduce"
-                },
-                "refId": "B"
-              },
-              {
-                "datasourceUid": "__expr__",
-                "model": {
-                  "conditions": [
-                    {
-                      "evaluator": {
-                        "params": [
-                          0.05
-                        ],
-                        "type": "gt"
-                      }
-                    }
-                  ],
-                  "expression": "B",
-                  "refId": "C",
-                  "type": "threshold"
-                },
-                "refId": "C"
-              }
-            ],
             "datasourceUid": "grafanacloud-prom",
-            "execErrState": "Error",
             "folder": "my-service",
             "for": "5m",
-            "interval": "1m",
             "labels": {
               "app": "my-service",
               "team": "platform"
             },
-            "noDataState": "NoData",
+            "query": "sum(rate(http_requests_total{status=~\"5..\"}[5m])) / sum(rate(http_requests_total[5m]))",
+            "threshold": {
+              "op": "gt",
+              "value": 0.05
+            },
             "title": "High Error Rate"
           }
         },
@@ -351,7 +309,7 @@ spec:
   - email: toolsinfra@gmail.com
     name: Nidhi Rai
   maturity: alpha
-  minKubeVersion: 1.24.0
+  minKubeVersion: 1.26.0
   provider:
     name: nidhirai968
     url: https://github.com/nidhirai968/grafana-cloud-operator

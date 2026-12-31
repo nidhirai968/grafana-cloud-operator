@@ -93,7 +93,7 @@ func renderOne(raw []byte, clusterID string) (Result, error) {
 			return Result{}, err
 		}
 		payload["ruleGroupIntervalSeconds"] = interval
-		return Result{Kind: meta.Kind, Name: obj.Namespace + "/" + obj.Name, Payload: payload}, nil
+		return Result{Kind: meta.Kind, Name: obj.Namespace + "/" + obj.Name, Payload: payload, Warnings: controller.AlertRuleWarnings(&obj.Spec)}, nil
 
 	case "GrafanaDashboard":
 		var obj v1alpha1.GrafanaDashboard

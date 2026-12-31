@@ -50,37 +50,65 @@ spec:
           metadata:
             type: object
           spec:
-            description: GrafanaAlertRuleSpec defines the desired state of GrafanaAlertRule
+            description: |-
+              GrafanaAlertRuleSpec defines the desired state of GrafanaAlertRule.
+
+              An alert is written in one of two forms:
+                - simple: query, threshold and datasourceUid; the operator builds the
+                  Grafana query steps (query, reduce, threshold) itself.
+                - full: data and condition, Grafana's own query model, for anything the
+                  simple form cannot express.
             properties:
               annotations:
                 additionalProperties:
                   type: string
                 type: object
               condition:
+                description: Condition is the refId in data whose result fires the
+                  alert (full form).
                 type: string
               data:
+                description: Data is Grafana's list of queries and expressions (full
+                  form).
                 items:
+                  type: object
                   x-kubernetes-preserve-unknown-fields: true
+                minItems: 1
                 type: array
               datasourceUid:
+                description: |-
+                  DatasourceUID is the UID of the datasource the simple form's query
+                  runs against. The full form sets a datasourceUid in each data entry.
                 type: string
               dryRun:
                 type: boolean
               execErrState:
+                description: ExecErrState is the alert state when the query fails.
+                  Defaults to Error.
                 type: string
               folder:
                 type: string
               for:
+                description: |-
+                  For is how long the condition must hold before the alert fires.
+                  Defaults to 5m.
                 type: string
               group:
+                description: Group is the Grafana rule group; defaults to the resource's
+                  name.
                 type: string
               interval:
+                description: Interval is how often the rule group is evaluated. Defaults
+                  to 1m.
                 type: string
               labels:
                 additionalProperties:
                   type: string
                 type: object
               noDataState:
+                description: |-
+                  NoDataState is the alert state when the query returns no data.
+                  Defaults to NoData.
                 type: string
               notificationSettings:
                 properties:
@@ -91,18 +119,64 @@ spec:
                 type: object
               pause:
                 type: boolean
+              query:
+                description: Query is a PromQL or LogQL expression (simple form).
+                minLength: 1
+                type: string
+              queryRange:
+                description: |-
+                  QueryRange is how far back each evaluation of the query looks, as a
+                  duration such as 10m (simple form). Defaults to 10m.
+                type: string
+              reducer:
+                description: |-
+                  Reducer turns the query result into one number per series before the
+                  threshold is applied (simple form). Defaults to last. There is no sum:
+                  it would add up every point in queryRange, so its value would depend
+                  on Grafana's step; use increase() or sum_over_time() in the query.
+                enum:
+                - last
+                - mean
+                - max
+                - min
+                type: string
+              threshold:
+                description: Threshold is the value that fires the alert (simple form).
+                properties:
+                  op:
+                    enum:
+                    - gt
+                    - lt
+                    type: string
+                  value:
+                    type: number
+                required:
+                - op
+                - value
+                type: object
               title:
                 type: string
             required:
-            - condition
-            - data
-            - execErrState
             - folder
-            - for
-            - interval
-            - noDataState
             - title
             type: object
+            x-kubernetes-validations:
+            - message: set either query and threshold (simple form) or data and condition
+                (full form)
+              rule: has(self.query) || has(self.data)
+            - message: 'query and data cannot both be set: use the simple form (query)
+                or the full form (data), not both'
+              rule: '!(has(self.query) && has(self.data))'
+            - message: query and threshold must be set together
+              rule: has(self.query) == has(self.threshold)
+            - message: datasourceUid is required with query
+              rule: '!has(self.query) || has(self.datasourceUid)'
+            - message: 'condition is set automatically with query: remove it'
+              rule: '!has(self.query) || !has(self.condition)'
+            - message: condition is required with data
+              rule: '!has(self.data) || has(self.condition)'
+            - message: reducer and queryRange only apply to the simple form (query)
+              rule: has(self.query) || (!has(self.reducer) && !has(self.queryRange))
           status:
             description: GrafanaAlertRuleStatus defines the observed state of GrafanaAlertRule
             properties:

@@ -94,7 +94,19 @@ func (r *GrafanaAlertRuleReconciler) Reconcile(ctx context.Context, req ctrl.Req
 
 	hash := computeHash(map[string]any{"rule": payload, "interval": intervalSeconds})
 	forceSync, forced := forceSyncRequested(&alert, alert.Status.LastForceSyncAnnotation)
+	syncedMessage := "Synced to Grafana"
+	if warnings := AlertRuleWarnings(&alert.Spec); len(warnings) > 0 {
+		syncedMessage += "; warning: " + strings.Join(warnings, "; ")
+	}
 	if exists && alert.Status.Synced && alert.Status.AlertHash == hash && !forced {
+		// A spec change that leaves the payload unchanged still updates
+		// the message, so warnings appear and clear.
+		if alert.Status.Message != syncedMessage {
+			alert.Status.Message = syncedMessage
+			if err := r.Status().Update(ctx, &alert); err != nil {
+				return ctrl.Result{}, err
+			}
+		}
 		logger.V(1).Info("alert rule unchanged")
 		return requeueAfterResync(), nil
 	}
@@ -115,7 +127,7 @@ func (r *GrafanaAlertRuleReconciler) Reconcile(ctx context.Context, req ctrl.Req
 	}
 
 	alert.Status.Synced = true
-	alert.Status.Message = "Synced to Grafana"
+	alert.Status.Message = syncedMessage
 	alert.Status.LastSync = metav1.Now()
 	alert.Status.FolderUID = folderUID
 	alert.Status.AlertHash = hash
@@ -130,7 +142,19 @@ func (r *GrafanaAlertRuleReconciler) Reconcile(ctx context.Context, req ctrl.Req
 	return requeueAfterResync(), nil
 }
 
+// Defaults for fields the user may leave out. They only fill empty fields,
+// so a spec that sets them all is sent to Grafana unchanged.
+const (
+	defaultAlertFor          = "5m"
+	defaultAlertNoDataState  = "NoData"
+	defaultAlertExecErrState = "Error"
+	defaultAlertReducer      = "last"
+	defaultAlertQueryRange   = 10 * time.Minute
+)
+
 // ValidateAlertRule checks a spec for mistakes that Grafana would reject.
+// The CRD checks the same rules when the resource is applied; this repeats
+// them for dry-run, which runs without a cluster.
 func ValidateAlertRule(spec *monitoringv1alpha1.GrafanaAlertRuleSpec) error {
 	if strings.TrimSpace(spec.Folder) == "" {
 		return grafanautil.Permanent(fmt.Errorf("spec.folder must not be empty"))
@@ -141,10 +165,20 @@ func ValidateAlertRule(spec *monitoringv1alpha1.GrafanaAlertRuleSpec) error {
 			return grafanautil.Permanent(fmt.Errorf("spec.interval %q must be a duration of at least 1s, e.g. 1m", spec.Interval))
 		}
 	}
-	if len(spec.Data) == 0 {
-		return grafanautil.Permanent(fmt.Errorf("spec.data must contain at least one query"))
+
+	simple := strings.TrimSpace(spec.Query) != ""
+	switch {
+	case simple && len(spec.Data) > 0:
+		return grafanautil.Permanent(fmt.Errorf("spec.query and spec.data cannot both be set: use the simple form (query) or the full form (data), not both"))
+	case simple:
+		return validateSimpleAlert(spec)
+	case spec.Threshold != nil || spec.Reducer != "" || spec.QueryRange != "":
+		return grafanautil.Permanent(fmt.Errorf("spec.threshold, spec.reducer and spec.queryRange need spec.query"))
 	}
 
+	if len(spec.Data) == 0 {
+		return grafanautil.Permanent(fmt.Errorf("set either spec.query and spec.threshold (simple form) or spec.data and spec.condition (full form)"))
+	}
 	refIDs := make([]string, 0, len(spec.Data))
 	for i, d := range spec.Data {
 		var q struct {
@@ -163,6 +197,82 @@ func ValidateAlertRule(spec *monitoringv1alpha1.GrafanaAlertRuleSpec) error {
 	return nil
 }
 
+func validateSimpleAlert(spec *monitoringv1alpha1.GrafanaAlertRuleSpec) error {
+	if spec.Threshold == nil {
+		return grafanautil.Permanent(fmt.Errorf("spec.threshold is required with spec.query"))
+	}
+	if op := spec.Threshold.Op; op != "gt" && op != "lt" {
+		return grafanautil.Permanent(fmt.Errorf("spec.threshold.op %q must be gt (fires above the value) or lt (fires below it)", op))
+	}
+	if strings.TrimSpace(spec.DatasourceUID) == "" {
+		return grafanautil.Permanent(fmt.Errorf("spec.datasourceUid is required with spec.query"))
+	}
+	if spec.Condition != "" {
+		return grafanautil.Permanent(fmt.Errorf("spec.condition is set automatically with spec.query: remove it"))
+	}
+	switch spec.Reducer {
+	case "", "last", "mean", "max", "min":
+	case "sum":
+		return grafanautil.Permanent(fmt.Errorf("spec.reducer sum is not supported: it adds up every point in queryRange, so the result depends on Grafana's step; put increase() or sum_over_time() in the query instead"))
+	default:
+		return grafanautil.Permanent(fmt.Errorf("spec.reducer %q must be one of last, mean, max, min", spec.Reducer))
+	}
+	if spec.QueryRange != "" {
+		d, err := time.ParseDuration(spec.QueryRange)
+		if err != nil || d < time.Second {
+			return grafanautil.Permanent(fmt.Errorf("spec.queryRange %q must be a duration of at least 1s, e.g. 10m", spec.QueryRange))
+		}
+	}
+	return nil
+}
+
+// simpleAlertData expands the simple form into Grafana's query model: A
+// runs the query, B reduces each series to one number, C applies the
+// threshold. C is the condition. Call it only on a validated spec.
+func simpleAlertData(spec *monitoringv1alpha1.GrafanaAlertRuleSpec) []map[string]any {
+	queryRange := defaultAlertQueryRange
+	if spec.QueryRange != "" {
+		queryRange, _ = time.ParseDuration(spec.QueryRange) // validated
+	}
+	return []map[string]any{
+		{
+			"refId":             "A",
+			"datasourceUid":     spec.DatasourceUID,
+			"relativeTimeRange": map[string]any{"from": int64(queryRange.Seconds()), "to": 0},
+			"model":             map[string]any{"refId": "A", "expr": spec.Query},
+		},
+		{
+			"refId":         "B",
+			"datasourceUid": "__expr__",
+			"model": map[string]any{
+				"refId": "B", "type": "reduce", "expression": "A",
+				"reducer": firstNonEmpty(spec.Reducer, defaultAlertReducer),
+			},
+		},
+		{
+			"refId":         "C",
+			"datasourceUid": "__expr__",
+			"model": map[string]any{
+				"refId": "C", "type": "threshold", "expression": "B",
+				"conditions": []any{map[string]any{
+					"evaluator": map[string]any{"type": spec.Threshold.Op, "params": []any{spec.Threshold.Value}},
+				}},
+			},
+		},
+	}
+}
+
+// AlertRuleWarnings lists problems that do not stop the rule syncing.
+func AlertRuleWarnings(spec *monitoringv1alpha1.GrafanaAlertRuleSpec) []string {
+	var warnings []string
+	if ns := spec.NotificationSettings; ns != nil && ns.PolicyName != "" {
+		warnings = append(warnings, fmt.Sprintf(
+			"notificationSettings.policyName %q is ignored: Grafana routes alerts to notification policies by their labels, so set labels that match the policy instead",
+			ns.PolicyName))
+	}
+	return warnings
+}
+
 // BuildAlertRulePayload returns the body sent to Grafana's provisioning API
 // and the rule group's evaluation interval in seconds. It makes no network
 // calls, so dry-run uses it to show exactly what would be sent.
@@ -177,20 +287,26 @@ func BuildAlertRulePayload(alert *monitoringv1alpha1.GrafanaAlertRule, folderUID
 		intervalSeconds = int64(d.Seconds())
 	}
 
+	var data any = alert.Spec.Data
+	condition := alert.Spec.Condition
+	if strings.TrimSpace(alert.Spec.Query) != "" {
+		data, condition = simpleAlertData(&alert.Spec), "C"
+	}
+
 	// interval is a group-level setting in Grafana, so it is not part of the
 	// rule; the provisioning API calls the group field "ruleGroup".
 	payload := map[string]any{
 		"uid":          grafanautil.GenerateStableUID(alert.Namespace, alert.Name),
 		"title":        alert.Spec.Title,
 		"ruleGroup":    sanitizeGroupName(firstNonEmpty(alert.Spec.Group, alert.Name)),
-		"condition":    alert.Spec.Condition,
+		"condition":    condition,
 		"folderUID":    folderUID,
-		"noDataState":  alert.Spec.NoDataState,
-		"execErrState": alert.Spec.ExecErrState,
-		"for":          alert.Spec.For,
+		"noDataState":  firstNonEmpty(alert.Spec.NoDataState, defaultAlertNoDataState),
+		"execErrState": firstNonEmpty(alert.Spec.ExecErrState, defaultAlertExecErrState),
+		"for":          firstNonEmpty(alert.Spec.For, defaultAlertFor),
 		"annotations":  alert.Spec.Annotations,
 		"labels":       grafanautil.WithOwnerLabels(alert.Spec.Labels, clusterID),
-		"data":         alert.Spec.Data,
+		"data":         data,
 		"isPaused":     alert.Spec.Pause,
 	}
 	if ns := alert.Spec.NotificationSettings; ns != nil && ns.Receiver != "" {
