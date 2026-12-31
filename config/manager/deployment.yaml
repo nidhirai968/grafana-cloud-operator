@@ -23,7 +23,7 @@ spec:
       containers:
         - name: manager
           # Pinned to a release so every install runs the same code.
-          image: ghcr.io/nidhirai968/grafana-cloud-operator:v1.1.0
+          image: ghcr.io/nidhirai968/grafana-cloud-operator:v1.2.0
           imagePullPolicy: IfNotPresent
           args:
             - --leader-elect

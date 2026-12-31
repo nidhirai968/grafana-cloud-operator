@@ -77,10 +77,10 @@ Please keep PRs focused — one thing per PR makes review faster.
 
 ## Releasing (maintainers)
 
-1. Set `VERSION` in the `Makefile` and the image tag in `config/manager/deployment.yaml` to the new version.
-2. Regenerate the OLM bundle, naming the version it upgrades from:
+1. In the `Makefile`, set `VERSION` to the new version and `REPLACES` to the previous released version (the one OLM upgrades from). Set the image tag in `config/manager/deployment.yaml` to the new version.
+2. Regenerate and validate the OLM bundle. CI regenerates it with the `Makefile` defaults and fails if `bundle/` differs, so commit the result:
    ```bash
-   make bundle-validate REPLACES=1.1.0   # previous released version
+   make bundle-validate
    ```
    `bundle/` is generated from `config/`; edit the catalog text in `config/manifests/csv-base.yaml`, never `bundle/` itself.
 3. Merge to `main`, then tag: `git tag vX.Y.Z && git push origin vX.Y.Z`. CI publishes the image and the GitHub release.

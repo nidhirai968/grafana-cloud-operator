@@ -1,10 +1,10 @@
 # Release version (no leading v), image name and tag
-VERSION ?= 1.1.0
+VERSION ?= 1.2.0
 IMG ?= ghcr.io/nidhirai968/grafana-cloud-operator:v$(VERSION)
 PLATFORMS ?= linux/amd64,linux/arm64
 
 # OLM bundle. REPLACES is the previous bundle version this one upgrades from.
-REPLACES ?=
+REPLACES ?= 1.1.0
 BUNDLE_IMG ?= ghcr.io/nidhirai968/grafana-cloud-operator-bundle:v$(VERSION)
 OPERATOR_SDK_VERSION ?= v1.42.3
 OPERATOR_SDK ?= $(CURDIR)/bin/operator-sdk-$(OPERATOR_SDK_VERSION)
